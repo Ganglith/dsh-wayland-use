@@ -228,9 +228,13 @@ async function deliver(ctx, data, name, note) {
   return { text: `${note}\n（附件库不可用，已存到 ${file}，可以用 read_image 看）`, token: '' }
 }
 
-const SIZE_NOTE = (r) =>
-  `坐标空间 ${r.logical?.[0] ?? '?'}×${r.logical?.[1] ?? '?'}（逻辑像素），` +
-  `画面 ${r.physical?.[0] ?? '?'}×${r.physical?.[1] ?? '?'}`
+const SIZE_NOTE = (r) => {
+  const shown = r.size ? `${r.size[0]}×${r.size[1]}` : `${r.physical?.[0] ?? '?'}×${r.physical?.[1] ?? '?'}`
+  const full = r.physical && r.size && r.size[0] !== r.physical[0]
+    ? `（原图 ${r.physical[0]}×${r.physical[1]}，已缩到 ${shown}）`
+    : `画面 ${shown}`
+  return `坐标空间 ${r.logical?.[0] ?? '?'}×${r.logical?.[1] ?? '?'}（逻辑像素），${full}`
+}
 
 /** 把后端返回的 base64 变成 Buffer，顺手拼一句人话 */
 function unpack(r) {
@@ -296,7 +300,10 @@ export function apply(ctx) {
       description:
         '截当前屏幕，图片直接给你看。屏幕静止时取的是缓存帧（约 2ms），刚操作过则是操作后的新画面。' +
         'region 可以只截一块（省 token，也更清楚）。' +
-        '纯看文字用 wayland_read 更省，按文字点用 wayland_click_text 更快。',
+        '纯看文字用 wayland_read 更省，按文字点用 wayland_click_text 更快。\n' +
+        '**网页内容别用这个**：浏览器里的东西优先用 browser_* 工具（browser_read / browser_screenshot / ' +
+        'browser_click / browser_nav 等），它们读 DOM、拿真实文本、点元素不靠 OCR，又快又准。' +
+        '只有在浏览器工具接不上（页面是 canvas、或者根本不在被接管的那个 Chrome 窗口里）时才回来截屏。',
       parameters: {
         region: {
           type: 'object',
@@ -326,7 +333,12 @@ export function apply(ctx) {
           return deliver(ctx, buf, null,
             `截图（局部 ${args.region.w}×${args.region.h}，${kb}KB，帧龄 ${r.ageMs}ms）— ${SIZE_NOTE(r)}`)
         }
-        let r = await rpc('shot', { freshMs: args.freshMs ?? 150 })
+        // 要缩放时先拿原图（maxWidth 0），否则后端默认缩到 1536 宽、再缩一次
+        // 就是缩小两遍，细节白白丢掉。
+        let r = await rpc('shot', {
+          freshMs: args.freshMs ?? 150,
+          maxWidth: args.scale && args.scale !== 1 ? 0 : (args.maxWidth ?? 1536),
+        })
         let { buf, kb } = unpack(r)
         if (args.scale && args.scale !== 1) {
           // 缩放交给 ImageMagick：这里不值得为一次缩放拉起 PIL
@@ -341,6 +353,9 @@ export function apply(ctx) {
           try {
             buf = fs.readFileSync(out)
             kb = Math.round(buf.length / 1024)
+            if (r.size) {
+              r.size = [Math.round(r.size[0] * args.scale), Math.round(r.size[1] * args.scale)]
+            }
             fs.unlinkSync(out)
           } catch {}
           try { fs.unlinkSync(tmp) } catch {}
@@ -352,8 +367,10 @@ export function apply(ctx) {
     defineTool({
       name: 'wayland_read',
       description:
-        '把屏幕上的文字识别出来，带坐标。想知道界面写了什么、或者要确认某个操作生效了，用它比截图省 token。' +
-        '第一次调用会慢一点（tesseract 冷启动约 300ms），之后更快。',
+        '把屏幕上的文字识别出来。想知道界面写了什么、或者要确认某个操作生效了，用它比截图省 token。' +
+        '默认只给文字、不给坐标（要坐标加 coords: true），要看全整屏先别急着 max —— 找特定文字用 contains 过滤。\n' +
+        '**网页内容优先用 browser_read**：它直接读 DOM，拿的是真实文本（不受字形、颜色、清除缓存影响），' +
+        '也不占 OCR 时间。这个工具留给原生窗口（IDE、聊天客户端、系统设置）和浏览器工具接不上的情况。',
       parameters: {
         region: {
           type: 'object',
@@ -366,6 +383,12 @@ export function apply(ctx) {
         },
         lang: { type: 'string', description: 'tesseract 语言包，默认 chi_sim+eng' },
         contains: { type: 'string', description: '只返回含这段文字的行' },
+        coords: {
+          type: 'boolean',
+          description: '要不要带坐标，默认 false。要接着点某一条时才开 —— 不带坐标的行短一半，' +
+            '而点击可以直接用 wayland_click_text 按文字点，多数时候用不上坐标',
+        },
+        max: { type: 'integer', description: '最多列几行，默认 60' },
       },
       output: textOutput,
       presentCall: present('Wayland read'),
@@ -379,12 +402,18 @@ export function apply(ctx) {
           items = items.filter((i) => i.text.toLowerCase().includes(n))
         }
         if (!items.length) return { text: '屏幕上没识别到文字（或者都写在图片里了，用 wayland_screenshot 看）' }
-        const lines = items
-          .slice(0, 80)
-          .map((i) => `(${i.cx}, ${i.cy})  ${i.text}`)
+        const cap = Math.max(1, args.max ?? 60)
+        const shown = items.slice(0, cap)
+        const lines = args.coords
+          ? shown.map((i) => `(${i.cx}, ${i.cy})  ${i.text}`)
+          : shown.map((i) => i.text)
+        const more = items.length > shown.length
+          ? `\n…还有 ${items.length - shown.length} 段（要看得调大 max，或在 contains 里给关键词过滤）`
+          : ''
         return {
-          text: `识别到 ${items.length} 段文字（${r.ms}ms，坐标是逻辑像素，可直接喂给 wayland_act 的 click）：\n` +
-            lines.join('\n'),
+          text: `识别到 ${items.length} 段文字（${r.ms}ms）：\n` +
+            lines.join('\n') + more +
+            (args.coords ? '' : '\n（要坐标给 coords: true；要直接点某一条用 wayland_click_text）'),
         }
       },
     }),
@@ -416,6 +445,8 @@ export function apply(ctx) {
         '一次做一串操作，只回最终截图。这是主力工具：点输入框、打字、回车、再点按钮，一次调用全干完，' +
         '不用一步步来。步骤在本地连续执行，不产生额外往返。\n' +
         '坐标用截图里看到的逻辑像素。shot=false 可以不要截图（纯键盘操作时更快）。\n' +
+        '**浏览器里的操作别用这个**：先用 browser_* 工具（browser_nav / browser_click / browser_input / ' +
+        'browser_read），它们直接操作 DOM，不靠坐标也不靠 OCR；只有在浏览器工具接不上时才退到点坐标。\n' +
         '例子：[{op:"click",x:400,y:60},{op:"type",text:"你好"},{op:"key",combo:"Return"}]',
       parameters: {
         steps: { ...STEP_SPEC, required: true },
@@ -429,6 +460,7 @@ export function apply(ctx) {
           type: 'boolean',
           description: 'clickText 步遇到屏幕共享授权弹窗时按哪一边，默认 true（共享/放行）',
         },
+        maxWidth: { type: 'integer', description: '结果截图宽度上限，默认 1536；要原图给 0' },
       },
       output: shotOutput,
       presentCall: present('Wayland act'),
@@ -440,6 +472,7 @@ export function apply(ctx) {
           window: args.window,
           freshMs: args.freshMs ?? 250,
           acceptShare: args.acceptShare ?? true,
+          maxWidth: args.maxWidth ?? 1536,
         }, 120000)
         const did = (r.steps || []).join(' → ')
         if (args.shot === false) return { text: `已执行：${did}（${r.ms}ms）`, token: '' }
@@ -454,7 +487,9 @@ export function apply(ctx) {
       description:
         '按屏幕上的文字点：识别 → 找到那段字 → 点它中心。不用先截图猜坐标。' +
         '找到多个时用 nth 选第几个（按从上到下、从左到右）。' +
-        '当前视野没有就自己翻页继续找；要翻的是某个窗口里的内容时，用 window 给它标题字样。',
+        '当前视野没有就自己翻页继续找；要翻的是某个窗口里的内容时，用 window 给它标题字样。\n' +
+        '**网页里的元素别用这个**：用 browser_click（要真实鼠标事件时）或 browser_eval，它们按 DOM 找元素，' +
+        '不受字号、颜色、OCR 识别率影响。这个工具给原生窗口用。',
       parameters: {
         text: { type: 'string', required: true, description: '要点的文字（模糊包含即可，比如按钮上的字）' },
         nth: { type: 'integer', description: '第几个匹配，默认 0' },
@@ -533,14 +568,27 @@ export function apply(ctx) {
 
     defineTool({
       name: 'wayland_launch',
-      description: '启动一个程序（在用户桌面上，不是后台守护）。比如 "nautilus"、"gnome-text-editor"、"firefox"。',
+      description: '启动一个程序（在用户桌面上，不是后台守护）。比如 "nautilus"、"gnome-text-editor"、"firefox"。' +
+        '启动前会先查它是不是已经在跑了 —— 已经在跑就直接复用、绝不再开一个（QQ/微信这类单实例程序被拉第二次会' +
+        '弹登录窗，用户看到的是「明明开着又要我登录」）。真要再开一个实例就传 force=true。',
       parameters: {
         command: { type: 'string', required: true, description: '要跑的命令，可以带参数' },
+        window: { type: 'string', description: '复用已有实例时顺手把它提到前台（窗口标题子串）' },
+        raise: { type: 'boolean', description: '已经在跑时按命令名猜窗口标题并提到前台' },
+        force: { type: 'boolean', description: '无视「已经在跑」，强行再起一个实例' },
       },
       output: textOutput,
       presentCall: present('Wayland launch'),
       async execute(args) {
-        const r = await rpc('launch', { command: args.command }, 15000)
+        const r = await rpc('launch', {
+          command: args.command, window: args.window,
+          raise: args.raise ?? false, force: args.force ?? false,
+        }, 20000)
+        if (r.reused) {
+          const who = (r.running || []).map(x => `${x.name}(pid ${x.pid})`).join('、')
+          const w = r.window ? '，已提到前台' : (r.why ? `，但那窗口没提到前台：${r.why}` : '')
+          return { text: `「${r.argv[0]}」已经在跑，没有再开新的：${who}${w}` }
+        }
         return { text: `已启动 ${r.argv.join(' ')}（pid ${r.pid}）` }
       },
     }),

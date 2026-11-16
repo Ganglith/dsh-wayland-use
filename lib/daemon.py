@@ -130,6 +130,11 @@ class Session:
         self.alive = False
         self.action_at = 0.0
         self._subs = []
+        # OCR 结果缓存：同一帧、同一套参数不必重复喂 tesseract。一次 ocr 是
+        # 0.5s 上下，而模型很常在同一个画面上连问几句（先 read 看有什么，再
+        # click_text 点其中一个），第二次白等一遍。键里带 frame_seq，画面一变
+        # 就自动失效，不会回旧结果。
+        self._ocr_cache = {}
 
     # ── D-Bus 小工具 ────────────────────────────────────────────────────────
     def call(self, dest, path, iface, method, params=None, sig=None, timeout=10000):
@@ -489,25 +494,43 @@ class Session:
         if f and f != 1:
             im = im.resize((int(im.width * f), int(im.height * f)), Image.LANCZOS)
         W, H = im.width, im.height
-        spec = (tiles or os.environ.get("DSH_WAYLAND_OCR_TILES", "4x3")).lower()
-        try:
-            nx, ny = [max(1, int(v)) for v in spec.split("x", 1)]
-        except ValueError:
-            nx, ny = 4, 3
-        # 小图切了反而更慢（进程启动开销占比高），也更容易把一行切碎
-        if W < 640 or H < 480:
-            nx = ny = 1
+        # 可以写多个网格用 `+` 连起来，几套切法的结果取并集（见下面的并集
+        # 去重）。默认 **2x2**，这是实测三组场景之后选的：
+        #   · 彩色/浅色小字（7 行真值）：4x3 只认出 **4 行**，2x2 认出 7 行
+        #     —— 彩色字被 4x3 的竖切边界切碎，整行的字被当成图块吞掉，用户
+        #     说的「色彩识别出问题」就是它；
+        #   · 长正文 20 行：2x2 与 4x3 都是 20/20，不丢不重；
+        #   · 稀疏画面（屏幕正中一个窗口、四周大片纯色）：两者都是 8/11。
+        # 而且 2x2 更快：真实桌面双语言一遍 2x2 0.53s、4x3 要 1.6~3.1s（块数
+        # 多一倍，每块还得让 tesseract 重做一遍版面分析）。所以 4x3 既不更
+        # 准、也不更快，没有理由再用它当默认。
+        specs = [s for s in (tiles or os.environ.get(
+            "DSH_WAYLAND_OCR_TILES", "2x2")).lower().split("+") if s.strip()]
+        if not specs:
+            specs = ["2x2"]
+        grids = []
+        for spec in specs:
+            try:
+                gx_, gy_ = [max(1, int(v)) for v in spec.split("x", 1)]
+            except ValueError:
+                gx_, gy_ = 4, 3
+            # 小图切了反而更慢（进程启动开销占比高），也更容易把一行切碎
+            if W < 640 or H < 480:
+                gx_ = gy_ = 1
+            if (gx_, gy_) not in grids:
+                grids.append((gx_, gy_))
         psm = psm or os.environ.get("DSH_WAYLAND_OCR_PSM", "6")
         ov = int(24 * max(1, f))
 
         jobs = []
-        for gy in range(ny):
-            for gx in range(nx):
-                x0 = gx * W // nx
-                x1 = W if gx == nx - 1 else (gx + 1) * W // nx
-                y0 = gy * H // ny
-                y1 = H if gy == ny - 1 else (gy + 1) * H // ny
-                jobs.append((gx, gy, x0, y0, x1, y1))
+        for nx, ny in grids:
+            for gy in range(ny):
+                for gx in range(nx):
+                    x0 = gx * W // nx
+                    x1 = W if gx == nx - 1 else (gx + 1) * W // nx
+                    y0 = gy * H // ny
+                    y1 = H if gy == ny - 1 else (gy + 1) * H // ny
+                    jobs.append((gx, gy, x0, y0, x1, y1))
 
         def run(job):
             gx, gy, x0, y0, x1, y1 = job
@@ -551,11 +574,25 @@ class Session:
                 rows.append((text, gl, gt, w, h))
             return rows
 
-        if nx * ny == 1:
+        if len(jobs) == 1:
             rows = run(jobs[0])
         else:
-            with ThreadPoolExecutor(max_workers=min(12, nx * ny)) as ex:
+            with ThreadPoolExecutor(max_workers=min(12, len(jobs))) as ex:
                 rows = [r for part in ex.map(run, jobs) for r in part]
+        # 多网格并集：同一处文字会被两套切法各读一遍，坐标差几个像素。不去重
+        # 的话 `_rows_to_items` 会把它们当成相邻两词拼起来，变成
+        # "ALPHA ALPHA" 这种，反而更难匹配。按「文本 + 8px 量化坐标」去掉重复，
+        # 先到先得（4x3 排在前面，它的行切分更细）。
+        if len(grids) > 1:
+            seen = set()
+            uniq = []
+            for text, gl, gt, w, h in rows:
+                key = (text.strip().lower(), round(gl / 8), round(gt / 8))
+                if key in seen:
+                    continue
+                seen.add(key)
+                uniq.append((text, gl, gt, w, h))
+            rows = uniq
         # 坐标一律按「放大后的图」原样返回，除以 f 和 k 的换算只在 ocr() 里
         # 做一次 —— 两边各除一次 f 会让结果缩成一半（f=2 时正好看起来「勉强
         # 对」），是最难发现的那种错。
@@ -725,8 +762,17 @@ class Session:
     def _anchor(item, needle):
         """把落点从「整行中心」收回到 needle 真正覆盖的那几个词上。
 
-        精确子串命中直接按字符偏移取；模糊命中（OCR 把 alpha 认成 aLpha 这类）
-        按词比相似度取最像的那一两个词。都对不上才退回整条中心。
+        做法是**把 needle 字符级对齐回整行文本**，取它覆盖的字符区间，再挑与
+        这段区间相交的词块，最后取这些词块的并集中心。
+
+        为什么不「只挑最像的那一个词」（早先的写法，别改回去）：OCR 会把一个
+        词切成两半，按钮 `ALPHA` 被读成 `ALPH. LPHA`，此时 `ALPHA` 与后半块
+        `LPHA` 的相似度（0.8）比与前半块 `ALPH.`（0.6）更高，落点就漂到右半
+        截 —— 实测 12.5px 的右偏，正是用户说的「往右下偏几个像素」。字符级对
+        齐会把这两块都算进 needle 的覆盖区间，中心回到整段中间，偏移消失。
+
+        同样受益的还有中文：`确认` 被读成 `确 认`（两块）时，字符级对齐覆盖
+        两块，而不是只取其中一个字。
         """
         import difflib
         words = item.get("words") or []
@@ -734,18 +780,34 @@ class Session:
         hay = item.get("text", "").lower()
         if not words or not n:
             return item["cx"], item["cy"]
-        if item.get("_word"):
-            # _match 的词级模糊已经指出是哪个词了，直接用
-            w = item["_word"]
-            return round(w["x"] + w["w"] / 2, 1), round(w["y"] + w["h"] / 2, 1)
-        pos = hay.find(n)
-        if pos >= 0:
-            end = pos + len(n)
+
+        # ① need needle 在 hay 里覆盖的字符区间。占用对齐上的字数太少就说明
+        #    这行根本不是在讲这件事（乱行的偶然字符匹配），不许采信。
+        span = None
+        try:
+            sm = difflib.SequenceMatcher(None, n, hay, autojunk=False)
+            blocks = [b for b in sm.get_matching_blocks() if b.size > 0]
+            if blocks and sum(b.size for b in blocks) >= max(2, int(len(n) * 0.5)):
+                span = (min(b.b for b in blocks),
+                        max(b.b + b.size for b in blocks))
+        except Exception:
+            span = None
+
+        picked = []
+        if span:
+            lo, hi = span
             picked = [w for w in words
-                      if w["off"] < end and w["off"] + len(w["text"]) > pos]
-        else:
-            # 模糊：单看最像的一个词，再看相邻两词连起来（"echo19" 这类）
-            best, picked = 0.0, []
+                      if w["off"] < hi and w["off"] + len(w["text"]) > lo]
+
+        # ② _match 的词级模糊若已指名某个词块：它在上面那段覆盖区间里就按区间
+        #    算（说不定 needle 本身就是被切碎的两块），不在才退回它自己。
+        w0 = item.get("_word")
+        if w0 and w0 not in picked:
+            picked = [w0]
+
+        # ③ 都对不上时退回「最像的一个/两个相邻词」，至少比整行中心近。
+        if not picked:
+            best = 0.0
             for i, w in enumerate(words):
                 cands = [(w["text"], [w])]
                 if i + 1 < len(words):
@@ -1211,11 +1273,23 @@ class Session:
         return cx, cy
 
     def ocr(self, lang=None, region=None, upscale=None, langs=None,
-            tiles=None, psm=None):
+            tiles=None, psm=None, cache=True):
         import io
         from PIL import Image
 
         data, _age = self.shot()
+        # 同一个画面 + 同一套参数，直接给上次的结果。键里带 frame_seq，帧一变
+        # 就整个失效，不会拿到旧画面上的坐标。
+        try:
+            key = (self.frame_seq, lang, str(sorted((region or {}).items())
+                                           if isinstance(region, dict) else region),
+                   upscale, tuple(langs) if langs else None, tiles, psm)
+        except Exception:
+            key = None
+        if cache and key is not None:
+            got = self._ocr_cache.get(key)
+            if got is not None:
+                return [dict(i) for i in got]
         im = Image.open(io.BytesIO(data)).convert("RGB")
         lw, lh = self.logical or im.size
         k = im.width / float(lw)          # 逻辑 → 整帧图片像素
@@ -1269,6 +1343,11 @@ class Session:
                 self._ocr_image(im, langs[0], max(1.0, f),
                                 tiles=tiles, psm=psm), off, k, f)
         items.sort(key=lambda i: (round(i["y"] / 12), i["x"]))
+        if key is not None:
+            # 只留最近几帧的缓存：翻页时每屏都不同帧，不清理会一直涨
+            if len(self._ocr_cache) > 8:
+                self._ocr_cache.clear()
+            self._ocr_cache[key] = [dict(i) for i in items]
         return items
 
     def find_text(self, needle, lang=None, region=None, nth=0):
@@ -1289,7 +1368,12 @@ class Session:
         if hit:
             return self._with_anchor(hit, needle), items
 
-        # 第三级：放大重跑。代价 ~1.5s，只有前面都落空才走。
+        # 第三级：放大重跑。这一级最贵（2 倍图 5120×3200，双语言一遍要
+        # 1.5~3s），所以只在**值得**的时候走：1 倍图读到的条目太少，说明
+        # 画面本身字小 / 稀疏，放大才有救；1 倍已经读出上百条时放大并不会
+        # 多认出什么（实测同一帧 1 倍 150 条、2 倍 146 条），白等 2 秒。
+        if len(items) >= OCR_UP2_MIN:
+            return None, items
         items2 = self.ocr(lang=lang, region=region, upscale=2)
         hit = self._match(needle, n, items2, nth)
         if hit:
@@ -1401,7 +1485,7 @@ class Session:
         # 「滚哪里」—— 滚动必须落在内容区，否则滚的是壁纸。
         items = self.ocr(lang=lang, region=region, upscale=1)
         hit = self._match(needle, want, items, nth, threshold=STRICT)
-        if hit is None:
+        if hit is None and len(items) < OCR_UP2_MIN:
             items2 = self.ocr(lang=lang, region=region, upscale=2)
             hit = self._match(needle, want, items2, nth, threshold=STRICT)
             if hit is not None:
@@ -2380,6 +2464,11 @@ DIALOG_SHARE = ("share", "共享", "允许", "allow")
 # 也不能把「alpha2」当成「alpha120」点下去。
 STRICT = float(os.environ.get("DSH_WAYLAND_MATCH_STRICT", "0.88"))
 
+# 1 倍图读出多少条以上就认为「画面文字够多、放大救不了什么」，跳过 2 倍重跑。
+# 实测同一帧 1 倍 150 条 / 2 倍 146 条，2 倍一遍要 1.5~3s 却一条也多认不出；
+# 反过来稀疏画面（1 倍只有几条）放大才是真有用的。
+OCR_UP2_MIN = int(os.environ.get("DSH_WAYLAND_UPSCALE2_MIN", "24"))
+
 
 # ── 窗口枚举（AT-SPI，只用来拿标题和矩形；GTK4 的控件树喂不出可点节点）──────
 def windows():
@@ -2466,8 +2555,128 @@ def remote_agents():
     return out
 
 
+# 启动前用来判断「它是不是已经开着了」。桌面程序的可执行文件名和包名经常
+# 对不上（QQ 是 qq，微信是 wechat，Edge 是 microsoft-edge），所以除了取
+# argv[0] 的文件名，再按这几个别名归并。
+APP_ALIASES = {
+    "qq": ("qq", "linuxqq", "tencent-qq"),
+    "wechat": ("wechat", "weixin", "com.tencent.wechat"),
+    "weixin": ("wechat", "weixin", "com.tencent.wechat"),
+    "firefox": ("firefox", "firefox-bin", "firefox-esr"),
+    "microsoft-edge": ("microsoft-edge", "microsoft-edge-stable", "msedge"),
+    "google-chrome": ("google-chrome", "google-chrome-stable", "chrome"),
+    "code": ("code", "code-insiders", "code-oss"),
+    "gnome-text-editor": ("gnome-text-editor", "gedit"),
+    "loupe": ("loupe", "eog"),
+}
+
+
+def app_names(cmd):
+    """从一条启动命令推出「它可能以哪些进程名在跑」。"""
+    import shlex
+    if isinstance(cmd, (list, tuple)):
+        argv = [str(c) for c in cmd]
+    else:
+        try:
+            argv = shlex.split(str(cmd))
+        except ValueError:
+            argv = str(cmd).split()
+    argv = [x for x in argv
+            if not x.startswith("-") and "=" not in x] or argv
+    if not argv:
+        return []
+    base = os.path.basename(argv[0]).lower()
+    # 包装器自己不是应用名：留着 "flatpak"/"run"/"snap" 会让任何一条
+    # `flatpak run ...` 都匹配上别的 flatpak 进程，永远判成「已经在跑」。
+    wrappers = ("flatpak", "snap", "env", "run", "sh", "bash")
+    names = set()
+    if base not in wrappers:
+        names.add(base)
+    # 去掉常见启动包装，看里面真正的应用名
+    if base in ("flatpak", "snap", "env"):
+        for x in argv[1:]:
+            if x.startswith("-") or x in wrappers:
+                continue
+            b2 = os.path.basename(x).lower()
+            names.add(b2)
+            # flatpak 的 app id 形如 com.tencent.WeChat，取最后一段也用得上
+            if "." in b2:
+                names.add(b2.rsplit(".", 1)[-1])
+    names |= set(APP_ALIASES.get(base, ()))
+    for n in list(names):
+        names |= set(APP_ALIASES.get(n, ()))
+    return sorted(n for n in names if n and n not in wrappers)
+
+
+def running_procs(names):
+    """按名字找正在跑的进程（只读 /proc，看可执行文件名与命令行前几个词）。
+
+    为什么需要它：Wayland 下没有「激活某个窗口」的接口，`launch` 又是无脑
+    Popen —— 用户在 QQ 已经开着时再让我「打开 QQ」，就会又起一个实例，QQ 认
+    为主实例不在、弹出登录窗，用户看到的就是「QQ 明明在跑，却又让我重新登
+    录」。所以启动前必须先问一句「它是不是已经开着」。
+    """
+    want = {n.lower() for n in names}
+    if not want:
+        return []
+    out = []
+    me = os.getpid()
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return out
+    for pid in pids:
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                raw = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [x for x in raw.split("\0") if x]
+        if not argv:
+            continue
+        cand = {os.path.basename(argv[0]).lower()}
+        cand |= {os.path.basename(x).lower() for x in argv[1:4]
+                 if not x.startswith("-")}
+        if not (cand & want):
+            continue
+        out.append({"pid": int(pid), "name": os.path.basename(argv[0]),
+                    "cmd": " ".join(argv)[:160]})
+    return out
+
+
 # ── 请求处理 ────────────────────────────────────────────────────────────────
 S = Session()
+
+
+def shrink_jpeg(data, max_width):
+    """把一张 JPEG 缩到 max_width 宽，返回 (新数据, [实际宽, 实际高])。
+
+    原图 2560×1600 的 JPEG 有 1MB 上下，而模型看图的成本跟像素数走 —— 缩到
+    1536 宽，字节数掉到 1/4，文字照样认得出（真要抠小字用 region 截那一块，
+    别整屏硬看）。max_width <= 0 表示要原图。
+    """
+    if not max_width or max_width <= 0:
+        try:
+            from PIL import Image
+            import io as _io
+            im = Image.open(_io.BytesIO(data))
+            return data, [im.width, im.height]
+        except Exception:
+            return data, None
+    import io
+    from PIL import Image
+    im = Image.open(io.BytesIO(data))
+    if im.width <= max_width:
+        return data, [im.width, im.height]
+    nh = max(1, int(im.height * max_width / float(im.width)))
+    im = im.resize((max_width, nh), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=80)
+    return buf.getvalue(), [max_width, nh]
 
 
 def b64(meta, data):
@@ -2525,9 +2734,14 @@ def handle(req):
     if m == "shot":
         S.ensure()
         data, age = S.shot(int(a.get("freshMs", 180)))
+        # 整屏截图默认缩到 1536 宽再交出去。原图 2560×1600 的 JPEG 有 1MB 上下，
+        # 而模型看图的成本跟像素数走 —— 缩一半宽度，字节数掉到 1/4，文字照样
+        # 认得清（真要抠小字用 region 截那一块，别整屏硬看）。`maxWidth: 0`
+        # 可以要原图。
+        data, size = shrink_jpeg(data, int(a.get("maxWidth", 1536)))
         return {"ok": True, "result": b64({
             "logical": S.logical, "physical": S.physical,
-            "cursor": True, "ageMs": round(age, 1),
+            "cursor": True, "ageMs": round(age, 1), "size": size,
         }, data)}
 
     if m == "move":
@@ -2692,6 +2906,24 @@ def handle(req):
             argv = shlex.split(cmd)
         else:
             argv = [str(c) for c in cmd]
+
+        # 已经在跑就别再开一个。QQ/微信这类单实例程序被第二次拉起时会认为
+        # 主实例不在、弹登录窗，用户看到的是「明明开着，怎么又要我登录」。
+        # `force` 可以强行再开（多开、调试用）。
+        if not a.get("force"):
+            already = running_procs(app_names(argv))
+            if already:
+                win, why = None, None
+                if a.get("window"):
+                    win, why = S.focus_window(a["window"])
+                elif a.get("raise"):
+                    # 没给标题就按启动命令名去猜窗口标题
+                    win, why = S.focus_window(os.path.basename(argv[0]).lower())
+                return {"ok": True, "result": {
+                    "pid": already[0]["pid"], "argv": argv,
+                    "reused": True, "running": already[:8],
+                    "window": bool(win), "why": why}}
+
         try:
             p = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL,
@@ -2700,7 +2932,7 @@ def handle(req):
         except FileNotFoundError:
             raise Failure("找不到命令: %s" % argv[0])
         S.touch()
-        return {"ok": True, "result": {"pid": p.pid, "argv": argv}}
+        return {"ok": True, "result": {"pid": p.pid, "argv": argv, "reused": False}}
 
     if m == "act":
         # 一次调用干完一串动作，只回一张最终截图 —— 模型不用为每一步付一次往返
@@ -2777,10 +3009,15 @@ def handle(req):
             elif op == "launch":
                 import shlex
                 import subprocess
-                argv = shlex.split(st["command"]) if isinstance(st["command"], str) else st["command"]
-                subprocess.Popen(argv, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                                 start_new_session=True, cwd=os.path.expanduser("~"))
+                argv = shlex.split(st["command"]) if isinstance(st["command"], str) else [str(c) for c in st["command"]]
+                already = [] if st.get("force") else running_procs(app_names(argv))
+                if already:
+                    trace.append("「%s」已经在跑（pid %d），没再开新的" % (
+                        os.path.basename(argv[0]), already[0]["pid"]))
+                else:
+                    subprocess.Popen(argv, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                     start_new_session=True, cwd=os.path.expanduser("~"))
             elif op == "sleep":
                 time.sleep(float(st.get("seconds", 0.5)))
             else:
@@ -2793,6 +3030,7 @@ def handle(req):
         data, age = S.shot(int(a.get("freshMs", 250)))
         out["ageMs"] = round(age, 1)
         out.update({"logical": S.logical, "physical": S.physical})
+        data, out["size"] = shrink_jpeg(data, int(a.get("maxWidth", 1536)))
         return {"ok": True, "result": b64(out, data)}
 
     if m == "shot_crop":

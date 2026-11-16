@@ -50,27 +50,50 @@ DSH 的 HMR 会自动热载新的 patch，不用重启。**唯一的例外**：`
 
 | 工具 | 作用 |
 | --- | --- |
-| `wayland_screenshot` | 截图。`region` 局部、`scale` 缩放、`maxWidth` 限宽 |
-| `wayland_read` | OCR 读出屏幕上的文字**带坐标**，`contains` 过滤 |
+| `wayland_screenshot` | 截图。`region` 局部、`scale` 缩放、`maxWidth` 限宽（默认 1536，整屏原图约 4 倍字节） |
+| `wayland_read` | OCR 读出屏幕上的文字，`contains` 过滤，`coords: true` 才带坐标 |
 | `wayland_windows` | 列窗口标题 + 矩形 + 焦点标记（AT-SPI） |
 | `wayland_act` | **主力**：一次调用跑一串动作，只回一张最终截图 |
 | `wayland_click_text` | 按文字找并点击（不用自己猜坐标）；找不到自动翻页，`window` 指定翻哪个窗口，`acceptShare` 决定授权框按哪一边 |
 | `wayland_dialogs` | 查/关挡在最前面的屏幕共享授权弹窗（`close: true`；`accept` 默认 true 按「共享」放行，设 false 才按「取消」） |
 | `wayland_key` | 按组合键，如 `ctrl+a`、`super+Return` |
-| `wayland_launch` | 启动程序 |
+| `wayland_launch` | 启动程序；**已经在跑就不再开新的**（不然 QQ 会开新窗口重新登录），`force: true` 才强开 |
 | `wayland_status` | 自检；`reset: true` 重建会话 |
 
 `wayland_act` 的 step 支持：`click` `clickText` `type` `key` `move` `scroll`
 `wait` `waitText` `launch` `sleep`，每步可带 `settleMs`。能用批量就别逐步来 ——
 一次往返比十次往返快得多，这也是「笨」和「快」的真正差距。
 
+### 浏览器里的活先交给 browser_*
+
+装 `dsh-chrome-bridge` 之后有一整套 `browser_*`（`browser_read` / `browser_click` /
+`browser_nav` / `browser_input` / `browser_eval` …）。它们读 DOM、拿真实文本、按选择器
+点元素，不受字号颜色和 OCR 识别率影响，也不占截图和 OCR 的时间。本插件负责的是
+**原生窗口**（IDE、聊天客户端、系统设置）和浏览器工具接不上的情况（页面是 canvas、
+或者目标不在被接管的那个 Chrome 窗口里）。
+
+### 启动程序前先看在不在跑
+
+`wayland_launch` 会先扫 `/proc/*/cmdline` 找同名进程（含 `APP_ALIASES` 里的别名：
+`qq` ↔ `linuxqq`/`tencent-qq`、`wechat` ↔ `com.tencent.wechat`、`firefox` ↔
+`firefox-bin`…），在跑就直接返回 `reused: true` 和现有 pid，**不再 Popen**。
+没有这一层时，`wayland_launch("qq")` 会在 QQ 已经开着的情况下再拉一个实例出来，表现
+就是「明明在运行，却又开一个新窗口让人重新登录」。给 `window` 会顺手把已有窗口提到
+前台，`force` 则无视检查强开。
+
 ### 按文字点击怎么定位
 
 同一行被 OCR 读成一条之后，整条的中心常常落在行中间某个字上，点下去就是「点不准」。
-所以命中之后还要在行内再定位一次：拿 needle 在这行的字块列表里做子串匹配（不中再用
-difflib 比单词和相邻两词），把落点换成**目标词自己的中心**（返回里的 `x`/`y`，内部叫
-`ax`/`ay`）。`"LINE 019 alpha19 bravo19 ..."` 整行中心 631.8，`alpha19` 的中心是 532.8 ——
-差一百像素，正好点空。
+所以命中之后还要在行内再定位一次，把落点换成**目标那一段自己的中心**（返回里的 `x`/`y`，
+内部叫 `ax`/`ay`）。`"LINE 019 alpha19 bravo19 ..."` 整行中心 631.8，`alpha19` 的中心是
+532.8 —— 差一百像素，正好点空。
+
+行内定位用的是**字符级对齐**，不是「挑最像的那个词块」。`difflib.SequenceMatcher` 把
+needle 对齐回整行文本、取对齐覆盖的字符区间，再把这个区间相交的**所有**词块取并集求中心。
+这一改动来自一个真实故障：按钮上的 `ALPHA` 被 OCR 读成两块 `ALPH.` + `LPHA`，合并成
+`'ALPH. LPHA'` 之后，「挑最像的一个词」会挑到 `LPHA`（与 `ALPHA` 相似度 0.8，比 `ALPH.`
+的 0.6 高），落点漂到 (780.5,339.5)，**比正确位置右偏 12.5 像素** —— 正是「定位老是往
+右下偏几个像素」的成因。改成字符级对齐后落回整段中心 (768.0,339.5)。
 
 匹配也不只看「包含」：needle 以数字结尾时，匹配位置后面不能再跟数字；needle 里的数字
 组要和候选里的数字组逐组比相似度。否则 `alpha7 bravo7` 会撞上 `alpha74 bravo74`，
@@ -149,9 +172,15 @@ needle 形如 `LINE 150`（首词是 `line` 或纯数字）时还有两道**行�
   「滚了没变化」第一反应应该是先点它一下拿焦点，而不是判到底。
 - **`NotifyPointerAxis` 的 dy 不是逻辑像素**。本机实测 1 个单位 ≈ 2.7 逻辑像素（正文
   行高约 19px），翻一屏取 `区域高/2.7/5`（本机约 57），保证两屏重叠不漏行。
-- **OCR 横切条带是最差的切法**。8 条横切时整屏只能读出 0~4 行，改成 4×3 网格 + `--psm 6`
+- **OCR 横切条带是最差的切法**。8 条横切时整屏只能读出 0~4 行，改网格切块 + `--psm 6`
   后同一帧能读全 11 行（真值）。条带越宽，tesseract 越容易把大片纯色背景当图块整行
-  吞掉。现在默认 `DSH_WAYLAND_OCR_TILES=4x3`。
+  吞掉。现在默认 `DSH_WAYLAND_OCR_TILES=2x2`。
+- **网格不是越细越好，2×2 反而比 4×3 又准又快**。造了 7 行彩色小字（白/灰/蓝/绿/黄/红
+  在深底、黑在浅底，每行都含 `OK_CONFIRM`）实测召回：4×3 只认出 **4/7**、4×4 也是 4/7、
+  1×1 是 5/7，**2×2 和 3×2 都是 7/7**；20 行长正文各网格都 20/20 不丢不重。耗时（整屏
+  双语言）：2×2 **0.53~0.56s**、3×2 0.63~0.65s、4×3 **1.6~3.1s**。也就是说 4×3 既不更准
+  也不更快。`DSH_WAYLAND_OCR_TILES` 支持用 `+` 连多个网格取并集（`2x2+3x2`），但实测
+  并集会慢到 4~7s，只在真需要时开。
 - **`_merge_rows` 会整行吞字**。① 拉丁行「新读法不优于旧读法」时丢掉新行，却把已经
   攒下、「本来要被它顶掉」的行也一起丢了；② `chi_sim` 会把整片正文吐成一个几百像素高
   的巨型框，它跟每一行都算重叠，接着「中文读法胜出」就把整片拉丁正文全顶掉；
@@ -211,11 +240,12 @@ needle 形如 `LINE 150`（首词是 `line` 或纯数字）时还有两道**行�
 | `DSH_WAYLAND_PYTHON` | `/usr/bin/python3` | 需要带 `gi` |
 | `DSH_WAYLAND_JPEG_QUALITY` | `75` | 截图质量 |
 | `DSH_WAYLAND_OCR_LANGS` | `eng,chi_sim` | 并行通道 |
-| `DSH_WAYLAND_OCR_TILES` | `4x3` | OCR 网格切块（横切条带会整行吞字，别改回去） |
+| `DSH_WAYLAND_OCR_TILES` | `2x2` | OCR 网格切块，可用 `+` 连多个取并集（横切条带会整行吞字，别改回去） |
 | `DSH_WAYLAND_OCR_PSM` | `6` | tesseract 版面模式（6=单块连续文字，整屏最稳） |
 | `DSH_WAYLAND_MATCH_STRICT` | `0.88` | 翻页搜索时的严格相似度（低于它才去翻页） |
 | `DSH_WAYLAND_SCROLL_BUDGET` | `150` | 一次滚屏搜索最多花几秒 |
-| `DSH_WAYLAND_OCR_UPSCALE` | `1` | 默认放大倍数（找不到会自动升到 2） |
+| `DSH_WAYLAND_OCR_UPSCALE` | `1` | 默认放大倍数 |
+| `DSH_WAYLAND_UPSCALE2_MIN` | `24` | 1 倍图读出几条以上就跳过 2 倍重跑（1 倍已经上百条时放大不会再认出什么） |
 
 后端的 stderr 里带 ERROR/Traceback 的行会写到 `$TMPDIR/dsh-wayland-<uid>/daemon.log`。
 
