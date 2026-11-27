@@ -613,7 +613,9 @@ export function apply(ctx) {
         )
         return {
           text: [
-            `会话：${r.alive ? '活着' : '没起来'}`,
+            r.alive
+              ? `会话：活着（闲置 ${r.idleTimeout ?? 20}s 后会自动收掉，省 CPU）`
+              : '会话：已收掉（闲置回收/还没建；下一次调用会自动重建，约 0.3s）',
             `坐标空间：${r.logical?.join('×') ?? '?'}（逻辑）/ ${r.physical?.join('×') ?? '?'}（物理），缩放 ${Number(r.scale).toFixed(3)}`,
             `PipeWire 节点：${r.node ?? '-'}，已收 ${r.frames} 帧`,
             `JPEG 质量：${r.quality}`,
@@ -633,16 +635,24 @@ export function apply(ctx) {
       name: 'wayland_dialogs',
       description:
         '查/关挡在最前面的系统授权弹窗（Wayland 屏幕共享、远程控制这类）。' +
-        'close=true 会按「取消」把它关掉（不会按「共享」，不会把屏幕交出去）。' +
+        'close=true 会按 accept 指定的那一边：默认按「共享/允许」放行 —— 那个框是 HopToDesk/ToDesk ' +
+        '这类远控拿画面用的，按掉它等于掐断别人的远程连接；真要掐断就把 accept 设成 false（按「取消」）。' +
         '不带参数只查不动。注意：屏幕文字里出现「远程控制」不等于有弹窗，' +
         '必须看到授权框的取消/共享按钮行才算。',
       parameters: {
-        close: { type: 'boolean', description: '认出来就直接关掉' },
+        close: { type: 'boolean', description: '认出来就直接点掉' },
+        accept: {
+          type: 'boolean',
+          description: '按钮按哪一边：默认 true = 共享/允许（放行，让远控能用）；false = 取消/拒绝',
+        },
       },
       output: textOutput,
       presentCall: present('Wayland dialogs'),
       async execute(args) {
-        const r = await rpc('dialogs', { close: !!args.close }, 60000)
+        const r = await rpc('dialogs', {
+          close: !!args.close,
+          accept: args.accept ?? true,
+        }, 60000)
         const agents = (r.agents || []).map((a) => a.agent).filter((v, i, a) => a.indexOf(v) === i)
         if (!r.found) {
           return {
@@ -657,7 +667,8 @@ export function apply(ctx) {
           }
         }
         if (r.dismissed) {
-          return { text: `已关掉弹窗（点的按钮是「${r.button}」）。触发它的提示：${(r.mark || []).join('、')}` }
+          const side = r.accept === false ? '拒绝（远控会拿不到画面）' : '放行（远控照常可用）'
+          return { text: `已处理弹窗：按了「${r.button}」—— ${side}。触发它的提示：${(r.mark || []).join('、')}` }
         }
         if (!args.close) {
           return {
@@ -671,7 +682,7 @@ export function apply(ctx) {
         }
         return {
           text: [
-            `认到弹窗（${(r.mark || []).join('、')}），但没找到「取消/关闭」按钮，没敢乱点。`,
+            `认到弹窗（${(r.mark || []).join('、')}），但没找到「${r.accept === false ? '取消' : '共享'}」按钮，没敢乱点。`,
             r.texts?.length ? `屏幕上的文字：\n${r.texts.join('\n')}` : '',
           ].filter(Boolean).join('\n'),
         }

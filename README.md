@@ -4,23 +4,33 @@
 直接用 Mutter 的 `RemoteDesktop` + `ScreenCast` 两个 D-Bus 会话读写桌面，所以点击、
 按键、截图在纯 Wayland 会话下是真的生效，而不是只动 XWayland 的光标。
 
-## 为什么它比 cua-driver-native 快
+## 耗时实测
 
-关键差别是**常驻**：后端是一个 Python 进程，Mutter 会话和 GStreamer 管道从头到尾
-只建一次（约 300ms），之后每一步都在毫秒级。
+后端是一个 Python 进程，Mutter 会话和 GStreamer 管道建一次之后每一步都在毫秒级。
+下面这些数字是在本机（eDP-1 2560×1600@165，逻辑 1536×960）上量的，不是估计。
 
 | 操作 | 耗时 |
 | --- | --- |
-| `wayland_status` | 0.1ms |
-| `wayland_screenshot`（首次，含建会话） | ~230ms |
-| `wayland_screenshot`（之后，取缓存帧） | **2ms** |
-| 操作后截图（等到新帧） | ~47ms |
-| `wayland_key` | 1–2ms |
-| `wayland_click_text`（含 OCR） | ~170–190ms |
-| `wayland_act` 批量 3 步 + 截图 | ~600ms |
+| `wayland_status` | 0.01–0.07s（首个请求含进程启动） |
+| 建会话（冷启动，或闲置回收后第一次） | 0.22–0.31s |
+| `wayland_screenshot`（之后，取缓存帧） | **0.06s** |
+| 操作后截图（等到新帧） | ~0.05s |
+| `wayland_read` 整屏 OCR（双语言，2×2 网格） | 0.58–0.65s |
+| 同一画面第二次 `wayland_read` | **0.00s**（命中缓存） |
+| `wayland_click_text`（命中，含一次 OCR） | 0.67–1.0s |
+| `wayland_click_text`（未命中且不许翻页） | 0.6–1.9s |
+| `wayland_act` 单步 | 0.15s |
+| `wayland_launch`（已在跑，复用） | 0.01s |
 
-截图之所以能到 2ms：PipeWire 是**画面变化驱动**的，静止时不出帧，所以缓存帧就是
-当前画面；插件给每次输入动作打时间戳，帧比动作新就直接回缓存，不用重抓。
+截图之所以快：PipeWire 是**画面变化驱动**的，静止时不出帧，所以缓存帧就是当前画面；
+插件给每次输入动作打时间戳，帧比动作新就直接回缓存，不用重抓。
+
+OCR 是唯一的大头，所以做了两层省：同一参数 + 画面没被我们动过，0.8 秒内直接回上次
+结果（键里带 `action_at` 快照，任何点击/按键/滚动立刻作废，不会拿点击前的坐标去点）；
+1 倍图读出 ≥24 条就跳过 2 倍重跑（同一帧 1 倍读 150 条、2 倍读 146 条，白等 1.5–3 秒）。
+
+**不再常驻到永久**：闲置 20 秒收掉 ScreenCast 会话（省下 42% 的 CPU），再闲 10 分钟
+进程自己也退，下次调用自动拉起（约 200ms）。见「别常年挂着一路 165Hz 采集」。
 
 ## 截图
 
@@ -233,6 +243,23 @@ needle 形如 `LINE 150`（首词是 `line` 或纯数字）时还有两道**行�
   文案下方 60~400px」的常规约束一定全被过滤掉。`_find_btn` 因此加了宽松兜底：不套
   位置约束，但要求那行**短得像个孤零零的按钮**（≤3 个词块、首词长度与目标词差 ≤2）。
 
+## 别常年挂着一路 165Hz 采集
+
+ScreenCast 会话一旦建起来，pipeline 就一直是 PLAYING：pipewiresrc 的消费线程
+不停收帧，屏幕每跳一格都要 `videoconvert` + `jpegenc` 一遍。实测**后端进程空闲
+时占 42~44% 的 CPU**（3 秒里烧掉 1.3 秒 CPU），而这份缓存对下次调用毫无帮助 —
+— 下次要的是新画面。
+
+所以空闲 20 秒（`DSH_WAYLAND_IDLE_TIMEOUT`）就把会话整套收掉：`teardown()`
+只要 0.02 秒，收完 CPU 立刻归零，下次真要用时重建 0.22 秒。再闲 10 分钟
+（`DSH_WAYLAND_IDLE_EXIT`）后端进程自己退出，把那份 40MB 常驻内存也放了；宿主
+下次调用会自动重新拉起（约 200ms）。
+
+`resize` 过的 pipeline 不能拿 `Gst.State.PAUSED` 当省电开关：实测 PAUSED 确实
+能让 CPU 归零，但**切回 PLAYING 后 3 秒都等不到新帧**，而且 `teardown()` 会卡死
+在 `set_state(NULL)` 上（45 秒 faulthandler 超时，卡在 daemon.py:352）。所以省电
+只能靠整套收掉，不能靠暂停。
+
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
@@ -246,6 +273,8 @@ needle 形如 `LINE 150`（首词是 `line` 或纯数字）时还有两道**行�
 | `DSH_WAYLAND_SCROLL_BUDGET` | `150` | 一次滚屏搜索最多花几秒 |
 | `DSH_WAYLAND_OCR_UPSCALE` | `1` | 默认放大倍数 |
 | `DSH_WAYLAND_UPSCALE2_MIN` | `24` | 1 倍图读出几条以上就跳过 2 倍重跑（1 倍已经上百条时放大不会再认出什么） |
+| `DSH_WAYLAND_IDLE_TIMEOUT` | `20` | 闲置几秒后收掉 ScreenCast 会话（见上面「别常年挂着一路 165Hz 采集」） |
+| `DSH_WAYLAND_IDLE_EXIT` | `600` | 会话收掉后再闲多久就退出后端进程（`0` = 永不退出，常驻约 40MB） |
 
 后端的 stderr 里带 ERROR/Traceback 的行会写到 `$TMPDIR/dsh-wayland-<uid>/daemon.log`。
 

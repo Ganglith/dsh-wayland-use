@@ -85,6 +85,13 @@ def pump(ms=0.0):
         time.sleep(0.002)
 
 
+# 空闲时每轮最多处理多少个 GLib 事件。GLib 有「源一直在重复武装自己」的可能
+# （超时源到期就重新挂上），不设上限的话 `while pending(): iteration()` 会永远
+# 转不完 —— 表现为空闲时一个核 100%、D-Bus 也不再看。给个上限，剩下的留到下
+# 一轮，反正 select 那边 0.1s 就回来了。
+IDLE_PUMP_MAX = 32
+
+
 def num_sim(a, b):
     """数字相似度：先看数值是否相等（前导零不算差别），再退到字符比例。
 
@@ -129,6 +136,7 @@ class Session:
         self.clip_ready = False
         self.alive = False
         self.action_at = 0.0
+        self.idle_since = 0.0   # 空闲计时起点（0 = 没在计时）
         self._subs = []
         # OCR 结果缓存：同一帧、同一套参数不必重复喂 tesseract。一次 ocr 是
         # 0.5s 上下，而模型很常在同一个画面上连问几句（先 read 看有什么，再
@@ -310,6 +318,29 @@ class Session:
         return self.frame is not None and self.frame_seq > after
 
     def teardown(self):
+        self.idle_since = 0.0
+        # 光把 pipeline 置 NULL 只停掉了我们这一侧的消费，mutter 那边的
+        # ScreenCast 会话还在录、还在往 PipeWire 推流 —— 那份电照样烧。
+        # 必须显式 Stop 两个会话，让 mutter 自己把编码器停掉。
+        # 顺序：先停 RemoteDesktop（它隐式启动了 ScreenCast），再补一刀
+        # ScreenCast 兜底；两步都失败也无所谓，本来就可能已经自己关了。
+        for dest, path, iface in ((RDP, getattr(self, "rd", None), RDS),
+                                  (SCP, getattr(self, "sc", None), SCS)):
+            if not path:
+                continue
+            try:
+                # 超时给短一点：这是在空闲回收路径上跑的，万一 mutter 那边卡住，
+                # 最多让主循环堵 3s，不能被两个 Stop 耗掉十几秒。
+                self.call(dest, path, iface, "Stop", None, None, 1500)
+            except Exception:
+                pass
+        self.rd = None
+        self.sc = None
+        self.stream = None
+        self.node = None
+        self.logical = None
+        self.physical = None
+        self._ocr_cache = {}
         for sid in self._subs:
             try:
                 self.bus.signal_unsubscribe(sid)
@@ -453,16 +484,39 @@ class Session:
     def touch(self):
         """记下「刚刚动过手」的时刻，截图据此判断缓存帧是否已经反映了这次操作。"""
         self.action_at = time.monotonic()
+        self.idle_since = 0.0
+
+    def retire_if_idle(self, timeout=None):
+        """闲置超过 timeout 秒就把会话整套收掉，返回 True 表示收掉了。
+
+        不这么做的话，只要建过一次会话，pipeline 就永久 PLAYING：pipewiresrc
+        的消费线程一直在跑，屏幕每有一点变化都要 videoconvert + jpegenc 一遍，
+        笔记本上白烧电，而这份缓存对下次调用毫无帮助（下次要的是新画面）。
+        收掉只是把成本挪到「下次真要用的时候」—— 重建约 300ms。
+        """
+        t = IDLE_TIMEOUT if timeout is None else float(timeout)
+        if t <= 0 or not self.alive:
+            self.idle_since = 0.0
+            return False
+        if self.idle_since <= 0.0:
+            self.idle_since = time.monotonic()
+            return False
+        if time.monotonic() - self.idle_since < t:
+            return False
+        self.teardown()
+        return True
 
     def shot(self, fresh_ms=150):
         # 画面静止时 PipeWire 不出帧，死等只是白等：缓存帧只要晚于最后一次操作
         # 就是最新的。
+        self.idle_since = 0.0      # 有人在要画面，就不算空闲
         if self.frame is not None and self.frame_at >= self.action_at:
             return self.frame, (time.monotonic() - self.frame_at) * 1000.0
         seq = self.frame_seq
         self.wait_frame(fresh_ms, after=seq)
         if self.frame is None:
             raise Failure("还没有画面")
+        self.idle_since = 0.0
         return self.frame, (time.monotonic() - self.frame_at) * 1000.0
 
     # ── OCR（把截图变成可点的文字坐标，替代「猜坐标」）──────────────────────
@@ -1278,18 +1332,27 @@ class Session:
         from PIL import Image
 
         data, _age = self.shot()
-        # 同一个画面 + 同一套参数，直接给上次的结果。键里带 frame_seq，帧一变
-        # 就整个失效，不会拿到旧画面上的坐标。
+        # 同一套参数 + 画面没被我们动过，0.8 秒内直接给上次的结果。
+        #
+        # 早先拿 frame_seq 当键，实测几乎永远不命中：桌面一直在出新帧（时钟、
+        # 光标闪烁、GIF），0.4 秒里 frame_seq 就从 4 跳到 29。而模型的实际用法
+        # 是「先 read 看有什么、再 click_text 点其中一个」，两次调用相隔不到
+        # 一秒，中间画面并没有实质变化，却每次都要重跑一遍 0.6 秒的 OCR。
+        #
+        # 所以键换成「参数签名」，失效条件换成「最后一次操作之后 + 0.8s 内」：
+        # 任何点击/按键/滚动都会推高 action_at，缓存立刻作废，不会拿点击前的
+        # 坐标去点。
         try:
-            key = (self.frame_seq, lang, str(sorted((region or {}).items())
-                                           if isinstance(region, dict) else region),
+            sig = (lang, str(sorted((region or {}).items())
+                             if isinstance(region, dict) else region),
                    upscale, tuple(langs) if langs else None, tiles, psm)
         except Exception:
-            key = None
-        if cache and key is not None:
-            got = self._ocr_cache.get(key)
-            if got is not None:
-                return [dict(i) for i in got]
+            sig = None
+        if cache and sig is not None:
+            ent = self._ocr_cache.get(sig)
+            if ent is not None and ent[1] >= self.action_at \
+                    and time.monotonic() - ent[0] < 0.8:
+                return [dict(i) for i in ent[2]]
         im = Image.open(io.BytesIO(data)).convert("RGB")
         lw, lh = self.logical or im.size
         k = im.width / float(lw)          # 逻辑 → 整帧图片像素
@@ -1343,11 +1406,9 @@ class Session:
                 self._ocr_image(im, langs[0], max(1.0, f),
                                 tiles=tiles, psm=psm), off, k, f)
         items.sort(key=lambda i: (round(i["y"] / 12), i["x"]))
-        if key is not None:
-            # 只留最近几帧的缓存：翻页时每屏都不同帧，不清理会一直涨
-            if len(self._ocr_cache) > 8:
-                self._ocr_cache.clear()
-            self._ocr_cache[key] = [dict(i) for i in items]
+        if sig is not None:
+            self._ocr_cache[sig] = (time.monotonic(), self.frame_at,
+                                    [dict(i) for i in items])
         return items
 
     def find_text(self, needle, lang=None, region=None, nth=0):
@@ -2469,6 +2530,24 @@ STRICT = float(os.environ.get("DSH_WAYLAND_MATCH_STRICT", "0.88"))
 # 反过来稀疏画面（1 倍只有几条）放大才是真有用的。
 OCR_UP2_MIN = int(os.environ.get("DSH_WAYLAND_UPSCALE2_MIN", "24"))
 
+# 空闲多久就把 ScreenCast 的 pipeline（以及整套 D-Bus 会话）收掉。
+#
+# 一直挂着 pipeline 的代价是实打实的：pipewiresrc 里跑着的是持续消费视频流的
+# 循环线程，屏幕上每一点风吹草动（光标闪、时钟跳秒、视频进度条）都要走一遍
+# videoconvert + jpegenc，再 base64 出来塞进 self.frame。笔记本上那是白烧电。
+# 而这一层缓存对首帧并没有帮助 —— 下一次调用要的本来就是「新」画面。
+#
+# 所以没事干的时候彻底停掉，下次调用 S.ensure() 自己重建（约 300ms，一次
+# 操作的后半段都不止这点）。
+IDLE_TIMEOUT = float(os.environ.get("DSH_WAYLAND_IDLE_TIMEOUT", "20"))
+
+# 会话已经收掉之后，再空转这么久就让进程自己退出。
+#
+# 这样做是为了不长时间占着一份 python + gi + GStreamer 的常驻内存（约 40MB）。
+# 退出是安全的：宿主那边的子进程 exit 事件会把句柄清掉，下次调用自动 spawn
+# 一个新的（启动约 200ms）。设成 0 表示永不退出。
+IDLE_EXIT = float(os.environ.get("DSH_WAYLAND_IDLE_EXIT", "600"))
+
 
 # ── 窗口枚举（AT-SPI，只用来拿标题和矩形；GTK4 的控件树喂不出可点节点）──────
 def windows():
@@ -2701,6 +2780,7 @@ def handle(req):
             "frames": S.frame_seq,
             "node": S.node,
             "quality": QUALITY,
+            "idleTimeout": IDLE_TIMEOUT,
             "remoteAgents": remote_agents(),
         }}
 
@@ -2822,6 +2902,12 @@ def handle(req):
         S.ensure()
         t0 = time.monotonic()
         items = S.ocr(lang=a.get("lang"), region=a.get("region"))
+        # 每条 item 上的 `words` 词块表是给 _anchor 算落点用的内部数据，
+        # 一条能带上六七个词块，整屏一百多条时这份 JSON 有三四倍的体积。
+        # 模型要的只是文字和位置，默认剥掉；真要词块就传 words: true。
+        if not a.get("words"):
+            items = [{k: v for k, v in i.items() if k != "words"}
+                     for i in items]
         return {"ok": True, "result": {
             "items": items, "count": len(items),
             "logical": S.logical,
@@ -2863,11 +2949,12 @@ def handle(req):
             if i + 1 < n:
                 pump(70)
         S.touch()
+        plain = {k: v for k, v in hit.items() if k != "words"}
         return {"ok": True, "result": {
-            "text": hit["text"], "x": sx, "y": sy,
-            "box": [hit["x"], hit["y"], hit["w"], hit["h"]],
+            "text": plain["text"], "x": sx, "y": sy,
+            "box": [plain["x"], plain["y"], plain["w"], plain["h"]],
             "pages": meta.get("pages", 0),
-            "fuzzy": bool(hit.get("fuzzy")),
+            "fuzzy": bool(plain.get("fuzzy")),
             "ms": round((time.monotonic() - t0) * 1000, 1),
         }}
 
@@ -2893,7 +2980,8 @@ def handle(req):
             pump(120)
         return {"ok": True, "result": {"found": seen, "gone": gone and not seen,
                                        "text": a["text"],
-                                       "hit": last}}
+                                       "hit": ({k: v for k, v in last.items()
+                                                if k != "words"} if last else None)}}
 
     if m == "launch":
         import shlex
@@ -3061,9 +3149,14 @@ def handle(req):
 
 def main():
     out = sys.stdout
+    ctx = GLib.MainContext.default()
+    retired_at = [0.0]      # 会话被收掉的时刻；0 = 没在倒计时退出
     while True:
+        # select 超时决定空闲时多久醒一次：0.1s 对手工操作完全够用（人等得住
+        # 100ms），又不会像 0.05s 那样一秒空转 20 次。真正让 select 早返回的
+        # 是有请求进来，而不是这个超时。
         try:
-            r, _, _ = select.select([sys.stdin], [], [], 0.05)
+            r, _, _ = select.select([sys.stdin], [], [], 0.1)
         except InterruptedError:
             continue
         if r:
@@ -3071,22 +3164,42 @@ def main():
             if not line:
                 break
             line = line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-                resp = handle(req)
-            except Failure as e:
-                resp = {"ok": False, "error": str(e)}
-            except Exception as e:
-                resp = {"ok": False, "error": "%s: %s" % (type(e).__name__, e),
-                        "trace": traceback.format_exc()}
-            resp["id"] = req.get("id") if isinstance(req, dict) else None
-            out.write(json.dumps(resp) + "\n")
-            out.flush()
-        # 空闲时也把 D-Bus 信号跑掉：剪贴板选区要在整个进程生命里持续服务
-        while GLib.MainContext.default().pending():
-            GLib.MainContext.default().iteration(False)
+            if line:
+                req = None
+                try:
+                    req = json.loads(line)
+                    resp = handle(req)
+                except Failure as e:
+                    resp = {"ok": False, "error": str(e)}
+                except Exception as e:
+                    resp = {"ok": False, "error": "%s: %s" % (type(e).__name__, e),
+                            "trace": traceback.format_exc()}
+                resp["id"] = req.get("id") if isinstance(req, dict) else None
+                out.write(json.dumps(resp) + "\n")
+                out.flush()
+            # 请求处理完立刻看有没有活要收 —— 别等到下一轮 select 走完
+            retired_at[0] = 0.0     # 还有人在用，别想着退出
+            S.retire_if_idle()
+            if not S.alive:
+                retired_at[0] = time.monotonic()   # 已经收掉了，开始算退出
+            continue
+        # 空闲：D-Bus 信号还是要跑（剪贴板选区得一直服务），但**限量**。
+        # 不设上限的 `while pending(): iteration()` 碰上「源不断重新武装自己」
+        # 会永远转不完 —— 空闲时一个核 100%，连 D-Bus 都读不下去。
+        for _ in range(IDLE_PUMP_MAX):
+            if not ctx.pending():
+                break
+            ctx.iteration(False)
+        # pipeline 该收了：一台笔记本上常年挂着一路 165Hz 的 ScreenCast，
+        # 屏幕每跳一格都要编码一遍，纯粹白烧电。
+        S.retire_if_idle()
+        if not S.alive and not retired_at[0]:
+            retired_at[0] = time.monotonic()
+        # 收掉之后又闲了很久，就把进程也放了 —— 没必要一直占着几十 MB
+        # 常驻内存等一个可能再也不来的调用。下次调用会自动重新拉起。
+        if retired_at[0] and IDLE_EXIT > 0 and not S.alive:
+            if time.monotonic() - retired_at[0] > IDLE_EXIT:
+                break
     S.teardown()
 
 
