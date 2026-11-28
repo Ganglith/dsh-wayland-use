@@ -2494,7 +2494,16 @@ class Session:
         return hits[min(nth, len(hits) - 1)]
 
 
-QUALITY = int(os.environ.get("DSH_WAYLAND_JPEG_QUALITY", "75"))
+# 管线出帧的 JPEG 质量。默认 88 而不是 75：实测 Q75 时正文小字整块识别不出来
+# （同一块文字 Q75 的 OCR 结果为空、Q88 能读出来），而 CPU 开销几乎没变
+# （空闲 43% vs 45%，因为瓶颈在色彩转换不在编码）。帧从 771KB 涨到 1028KB，
+# 但那是屏幕帧、只在进程内部流转，不占模型的 token。
+QUALITY = int(os.environ.get("DSH_WAYLAND_JPEG_QUALITY", "88"))
+
+# 交出去的图，宽超过这个数宿主就会自己降采样（实测 4500 宽的图到手只剩
+# 1600 宽）。所以放大要在本地夹到这条线以内 —— 超过它的放大不是「更清楚」，
+# 是白放大然后被压回去，反而比不放大更糊。
+HOST_MAX_W = int(os.environ.get("DSH_WAYLAND_HOST_MAX_W", "1600"))
 
 # ── 「屏幕共享 / 远程控制」授权框的判据（dismiss_dialog 和 dialogs 共用一套）──
 # 这类弹窗来自 xdg-desktop-portal-gnome 的 RemoteDesktopDialog，是别的远控程序
@@ -2731,12 +2740,17 @@ def running_procs(names):
 S = Session()
 
 
-def shrink_jpeg(data, max_width):
+def shrink_jpeg(data, max_width, quality=92):
     """把一张 JPEG 缩到 max_width 宽，返回 (新数据, [实际宽, 实际高])。
 
-    原图 2560×1600 的 JPEG 有 1MB 上下，而模型看图的成本跟像素数走 —— 缩到
-    1536 宽，字节数掉到 1/4，文字照样认得出（真要抠小字用 region 截那一块，
+    原图是物理像素（本机 2560×1600），而模型看图的成本跟像素数走 —— 缩到逻辑
+    宽（1536）字节数掉一半，文字照样认得出（真要抠小字用 region 截那一块，
     别整屏硬看）。max_width <= 0 表示要原图。
+
+    **缩放后重存用 Q92 而不是 Q80**：管线源帧已经是 Q88，再压一次 Q80 会让
+    正文小字彻底糊掉（实测同一块文字：Q75→1536 Q80 的 OCR 结果为空，
+    Q95→1536 Q92 能读出来）。1536 宽下 Q92 约 190KB，比 Q80 的 133KB 只多
+    57KB —— 这点字节换回看得见的字，值。
     """
     if not max_width or max_width <= 0:
         try:
@@ -2754,7 +2768,7 @@ def shrink_jpeg(data, max_width):
     nh = max(1, int(im.height * max_width / float(im.width)))
     im = im.resize((max_width, nh), Image.LANCZOS)
     buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=80)
+    im.save(buf, format="JPEG", quality=quality)
     return buf.getvalue(), [max_width, nh]
 
 
@@ -2822,6 +2836,9 @@ def handle(req):
         return {"ok": True, "result": b64({
             "logical": S.logical, "physical": S.physical,
             "cursor": True, "ageMs": round(age, 1), "size": size,
+            # 整屏图对应的逻辑坐标范围恒是整块屏，但明写出来，免得调用方
+            # 拿图上的像素当逻辑坐标用（1600 宽的图 × 0.96 才是逻辑 x）。
+            "region": [0, 0] + list(S.logical or []),
         }, data)}
 
     if m == "move":
@@ -3119,6 +3136,7 @@ def handle(req):
         out["ageMs"] = round(age, 1)
         out.update({"logical": S.logical, "physical": S.physical})
         data, out["size"] = shrink_jpeg(data, int(a.get("maxWidth", 1536)))
+        out["region"] = [0, 0] + list(S.logical or [])
         return {"ok": True, "result": b64(out, data)}
 
     if m == "shot_crop":
@@ -3129,19 +3147,93 @@ def handle(req):
         im = Image.open(io.BytesIO(data))
         lw, lh = S.logical or im.size
         sx = im.width / float(lw)
-        box = (int(a["x"] * sx), int(a["y"] * sx),
-               int((a["x"] + a["w"]) * sx), int((a["y"] + a["h"]) * sx))
+        # 逻辑坐标 → 物理像素。x/y 可能给负数（用户按窗口外沿估的），
+        # 直接裁会得到空图，所以先夹进画面里再裁。
+        x0 = max(0, min(int(round(a["x"] * sx)), im.width - 1))
+        y0 = max(0, min(int(round(a["y"] * sx)), im.height - 1))
+        x1 = max(x0 + 1, min(int(round((a["x"] + a["w"]) * sx)), im.width))
+        y1 = max(y0 + 1, min(int(round((a["y"] + a["h"]) * sx)), im.height))
+        box = (x0, y0, x1, y1)
         im = im.crop(box)
+        # 这块图对应的逻辑坐标范围，回给调用方 —— 模型据此知道「图上的点怎么换算
+        # 回 wayland_click_text 用的坐标」，不用再猜。
+        region = [round(x0 / sx, 1), round(y0 / sx, 1),
+                  round((x1 - x0) / sx, 1), round((y1 - y0) / sx, 1)]
         scale = float(a.get("scale", 1))
-        if a.get("maxWidth") and im.width > a["maxWidth"]:
-            scale = a["maxWidth"] / float(im.width)
+        mw = int(a.get("maxWidth", 0) or 0)
+        # 输出宽度的硬上限：宿主能收的宽度、以及调用方给的 maxWidth，取小的那个。
+        # 超过它的放大不是「更清楚」—— 交出去会被宿主降采样回来，先放大再缩回去，
+        # 反而比不放大更糊（实测 scale=3 的 4500 宽图，到模型手上只剩 1600 宽）。
+        hard = HOST_MAX_W
+        if mw > 0:
+            hard = min(hard, mw)
+        if im.width * scale > hard:
+            scale = hard / float(im.width)
         if scale != 1:
-            im = im.resize((max(1, int(im.width * scale)),
-                            max(1, int(im.height * scale))), Image.LANCZOS)
+            im = im.resize((max(1, int(round(im.width * scale))),
+                            max(1, int(round(im.height * scale)))), Image.LANCZOS)
         buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=88)
+        im.save(buf, format="JPEG", quality=92)
         return {"ok": True, "result": b64({"logical": S.logical,
                                            "physical": S.physical,
+                                           "region": region,
+                                           "size": [im.width, im.height],
+                                           "scale": round(scale, 4),
+                                           "ageMs": round(age, 1)}, buf.getvalue())}
+
+    if m == "shot_text":
+        # 按文字截图：先 OCR 找到这段字在哪，再把那一小块抠出来放大。
+        # 存在的理由 —— 调用方没法可靠地猜 region：它看的是缩过的图，
+        # 图上的 y 和逻辑 y 不是一回事（整屏图 1600 宽时差 0.96 倍），
+        # 而 AT-SPI 的窗口矩形在 Wayland 下又不给真值。让「我知道那段字叫什么」
+        # 直接换成「这块图」，比让人猜坐标靠谱得多。
+        S.ensure()
+        needle = str(a.get("text") or "")
+        if not needle:
+            raise Failure("shot_text 需要 text")
+        hit, items, meta = S.locate(needle, nth=int(a.get("nth", 0)),
+                                    max_pages=int(a.get("maxPages", 0)),
+                                    scroll=False, window=a.get("window"),
+                                    dismiss=False)
+        if hit is None:
+            near = " | ".join(x["text"] for x in items[:15])
+            raise Failure("屏幕上没找到「%s」%s" % (needle, "；看到的有：" + near if near else ""))
+        pad = int(a.get("pad", 8))
+        hx = hit.get("x", hit.get("cx", 0))
+        hy = hit.get("y", hit.get("cy", 0))
+        hw = hit.get("w", 0)
+        hh = hit.get("h", 0)
+        data, age = S.shot(int(a.get("freshMs", 180)))
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(data))
+        lw, lh = S.logical or im.size
+        sx = im.width / float(lw)
+        x0 = max(0, min(int((hx - pad) * sx), im.width - 1))
+        y0 = max(0, min(int((hy - pad) * sx), im.height - 1))
+        x1 = max(x0 + 1, min(int((hx + hw + pad) * sx), im.width))
+        y1 = max(y0 + 1, min(int((hy + hh + pad) * sx), im.height))
+        im = im.crop((x0, y0, x1, y1))
+        region = [round(x0 / sx, 1), round(y0 / sx, 1),
+                  round((x1 - x0) / sx, 1), round((y1 - y0) / sx, 1)]
+        # 抠出来的小块多半很窄，直接按宿主上限放到最大 —— 放大倍数夹在上限内，
+        # 这样「看清这行字」这件事一次就能做到位。
+        scale = 1.0
+        if im.width > 0:
+            scale = min(float(a.get("scale", 0) or 0) or (HOST_MAX_W / float(im.width)),
+                        HOST_MAX_W / float(im.width))
+        if scale > 1:
+            im = im.resize((max(1, int(round(im.width * scale))),
+                            max(1, int(round(im.height * scale)))), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return {"ok": True, "result": b64({"logical": S.logical,
+                                           "physical": S.physical,
+                                           "region": region,
+                                           "size": [im.width, im.height],
+                                           "scale": round(scale, 4),
+                                           "text": hit.get("text"),
+                                           "pages": meta.get("pages", 0),
                                            "ageMs": round(age, 1)}, buf.getvalue())}
 
     raise Failure("不认识的方法: %s" % m)

@@ -228,12 +228,33 @@ async function deliver(ctx, data, name, note) {
   return { text: `${note}\n（附件库不可用，已存到 ${file}，可以用 read_image 看）`, token: '' }
 }
 
+/**
+ * 交出去的图宽超过这个数，宿主会自己降采样 —— 放大到超过它等于先放大再被压回来，
+ * 比不放大更糊。所以本地就把宽度夹在这条线以内。
+ */
+const HOST_MAX_W = 1600
+
+/**
+ * 讲清楚「这张图」和「逻辑坐标」怎么换算 —— 用户最容易踩的坑就是拿图上的像素
+ * 当逻辑坐标去点，1600 宽的整屏图差着 0.96 倍，横向能偏出几十像素。
+ */
 const SIZE_NOTE = (r) => {
   const shown = r.size ? `${r.size[0]}×${r.size[1]}` : `${r.physical?.[0] ?? '?'}×${r.physical?.[1] ?? '?'}`
   const full = r.physical && r.size && r.size[0] !== r.physical[0]
-    ? `（原图 ${r.physical[0]}×${r.physical[1]}，已缩到 ${shown}）`
+    ? `原图 ${r.physical[0]}×${r.physical[1]}，已缩到 ${shown}`
     : `画面 ${shown}`
-  return `坐标空间 ${r.logical?.[0] ?? '?'}×${r.logical?.[1] ?? '?'}（逻辑像素），${full}`
+  const head = `坐标空间 ${r.logical?.[0] ?? '?'}×${r.logical?.[1] ?? '?'}（逻辑像素），${full}`
+  const reg = Array.isArray(r.region) && r.region.length === 4 ? r.region : null
+  if (!reg) return head
+  const [rx, ry, rw, rh] = reg
+  // 这张图覆盖的逻辑矩形 → 图上一点换回逻辑坐标的倍数（x/y 各算，宽高比可能不同）
+  const kx = r.size && r.size[0] ? rw / r.size[0] : 1
+  const ky = r.size && r.size[1] ? rh / r.size[1] : kx
+  const map = `覆盖逻辑 x=${Math.round(rx)}..${Math.round(rx + rw)}、` +
+    `y=${Math.round(ry)}..${Math.round(ry + rh)}；图上的点换回逻辑坐标：` +
+    `逻辑 x = ${Math.round(rx)} + 图上px × ${kx.toFixed(3)}，` +
+    `逻辑 y = ${Math.round(ry)} + 图上py × ${ky.toFixed(3)}`
+  return `${head}。${map}`
 }
 
 /** 把后端返回的 base64 变成 Buffer，顺手拼一句人话 */
@@ -314,53 +335,100 @@ export function apply(ctx) {
           },
           required: ['x', 'y', 'w', 'h'],
         },
-        scale: { type: 'number', description: '再缩放多少（0.5 = 一半大）。放大看细节用 2' },
-        maxWidth: { type: 'integer', description: '宽度上限，默认 1536' },
+        text: {
+          type: 'string',
+          description: '按文字截图：把屏幕上写着这段字的**那一小块**抠出来放大。' +
+            '比猜 region 靠谱 —— 你不用知道它对应的坐标，插件自己 OCR 找位置再裁。' +
+            '看不清某行字、要看某个按钮上的小字，用这个。给了 text 就忽略 region',
+        },
+        nth: { type: 'integer', description: 'text 命中多处时取第几个（从上到下、从左到右），默认 0' },
+        pad: { type: 'integer', description: 'text 截图时四周留多少逻辑像素的边，默认 8' },
+        scale: {
+          type: 'number',
+          description: '再缩放多少（0.5 = 一半大）。放大看细节用 2。' +
+            '输出宽度会被夹到 maxWidth 以内 —— 更大的图交出去也会被宿主降采样，' +
+            '所以夹住是为了不让它白糊一遍',
+        },
+        maxWidth: { type: 'integer', description: '宽度上限，默认 1600（宿主能收的上限，超了会被降采样）' },
+        window: { type: 'string', description: 'text 模式：只在这个标题含该片段的窗口里找' },
         freshMs: { type: 'integer', description: '最多等多久去等一帧更新的画面（默认 150）' },
       },
       output: shotOutput,
       presentCall: present('Wayland screenshot'),
       async execute(args) {
+        if (args.text) {
+          const r = await rpc('shot_text', {
+            text: args.text,
+            nth: args.nth ?? 0,
+            pad: args.pad ?? 8,
+            scale: args.scale ?? 0,
+            window: args.window,
+            freshMs: args.freshMs ?? 150,
+          }, 60000)
+          const { buf, kb } = unpack(r)
+          return deliver(ctx, buf, null,
+            `「${r.text}」那块（图 ${r.size?.[0]}×${r.size?.[1]}，放大 ${r.scale ?? 1} 倍，` +
+            `${kb}KB，帧龄 ${r.ageMs}ms）— ${SIZE_NOTE(r)}`)
+        }
         if (args.region) {
           const r = await rpc('shot_crop', {
             x: args.region.x, y: args.region.y,
             w: args.region.w, h: args.region.h,
             scale: args.scale ?? 1,
-            maxWidth: args.maxWidth ?? 1536,
+            maxWidth: args.maxWidth ?? HOST_MAX_W,
             freshMs: args.freshMs ?? 150,
           })
           const { buf, kb } = unpack(r)
+          const shrunk = r.scale && r.scale < (args.scale ?? 1) && (args.scale ?? 1) > 1
+            ? `（要的 ${args.scale} 倍被夹到 ${r.scale} 倍：再大交出去也会被宿主降采样）`
+            : ''
           return deliver(ctx, buf, null,
-            `截图（局部 ${args.region.w}×${args.region.h}，${kb}KB，帧龄 ${r.ageMs}ms）— ${SIZE_NOTE(r)}`)
+            `截图（局部 ${args.region.w}×${args.region.h}，${kb}KB，帧龄 ${r.ageMs}ms）${shrunk} — ${SIZE_NOTE(r)}`)
         }
         // 要缩放时先拿原图（maxWidth 0），否则后端默认缩到 1536 宽、再缩一次
         // 就是缩小两遍，细节白白丢掉。
+        const wantScale = args.scale ?? 1
         let r = await rpc('shot', {
           freshMs: args.freshMs ?? 150,
-          maxWidth: args.scale && args.scale !== 1 ? 0 : (args.maxWidth ?? 1536),
+          maxWidth: wantScale !== 1 ? 0 : (args.maxWidth ?? 1536),
         })
         let { buf, kb } = unpack(r)
-        if (args.scale && args.scale !== 1) {
-          // 缩放交给 ImageMagick：这里不值得为一次缩放拉起 PIL
-          const tmp = path.join(os.tmpdir(), `dsh-wl-s-${process.pid}-${Date.now()}.jpg`)
-          fs.writeFileSync(tmp, buf)
-          const out = tmp.replace('.jpg', `-x${args.scale}.jpg`)
-          await new Promise((res) => {
-            const c = spawn('magick', [tmp, '-resize', `${Math.round(args.scale * 100)}%`, out])
-            c.on('exit', res)
-            c.on('error', res)
-          })
-          try {
-            buf = fs.readFileSync(out)
-            kb = Math.round(buf.length / 1024)
-            if (r.size) {
-              r.size = [Math.round(r.size[0] * args.scale), Math.round(r.size[1] * args.scale)]
-            }
-            fs.unlinkSync(out)
-          } catch {}
-          try { fs.unlinkSync(tmp) } catch {}
+        let extra = ''
+        if (wantScale !== 1) {
+          // 源图宽（放大时看 physical，缩小时看当前图宽）
+          const srcW = wantScale > 1 ? (r.physical?.[0] ?? r.size?.[0] ?? 0) : (r.size?.[0] ?? 0)
+          const cap = Math.min(HOST_MAX_W, args.maxWidth && args.maxWidth > 0 ? args.maxWidth : HOST_MAX_W)
+          let eff = wantScale
+          if (wantScale > 1 && srcW > 0 && srcW * wantScale > cap) eff = cap / srcW
+          if (eff !== 1) {
+            // 缩放交给 ImageMagick：这里不值得为一次缩放拉起 PIL
+            const tmp = path.join(os.tmpdir(), `dsh-wl-s-${process.pid}-${Date.now()}.jpg`)
+            fs.writeFileSync(tmp, buf)
+            const out = tmp.replace('.jpg', `-x${eff}.jpg`)
+            await new Promise((res) => {
+              const c = spawn('magick', [tmp, '-resize', `${Math.round(eff * 100)}%`, out])
+              c.on('exit', res)
+              c.on('error', res)
+            })
+            try {
+              buf = fs.readFileSync(out)
+              kb = Math.round(buf.length / 1024)
+              if (r.size) {
+                r.size = [Math.round(r.size[0] * eff), Math.round(r.size[1] * eff)]
+              }
+              fs.unlinkSync(out)
+            } catch {}
+            try { fs.unlinkSync(tmp) } catch {}
+          }
+          if (eff !== wantScale) {
+            extra = wantScale > 1
+              // 整屏放大：原图 2560 宽已经在宿主上限之上，任何放大都会被压回 1600。
+              // 与其让调用方以为「放大了就清楚」，不如直说该换工具。
+              ? `（整屏图最多交 1600 宽，放不到 ${wantScale} 倍；想看细节请用 text 或 region 只取那一块）`
+              : `（要的 ${wantScale} 倍被夹到 ${eff.toFixed(2)} 倍）`
+          }
         }
-        return deliver(ctx, buf, null, `截图（${kb}KB，帧龄 ${r.ageMs}ms）— ${SIZE_NOTE(r)}`)
+        return deliver(ctx, buf, null, `截图（${kb}KB，帧龄 ${r.ageMs}ms）${extra} — ${SIZE_NOTE(r)}`)
       },
     }),
 
