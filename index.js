@@ -13,7 +13,7 @@
  * 一旦失败整个插件会静默挂掉，所以工具对象在这里按它的产出形状手搓。
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -22,6 +22,29 @@ import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DAEMON = path.join(HERE, 'lib', 'daemon.py')
+
+// ── 给 CUA（computer-use）铺路 ───────────────────────────────────────────────
+// 本插件自己的截图走 daemon.py 的 Mutter ScreenCast → PipeWire，不受 lockdown
+// 影响；但 DSH 自带的 computer-use / get_desktop_state 走的是一个独立 native
+// 库（@trycua/cua-driver），它默认用 X11 后端抓屏，纯 Wayland 下必定拿到
+//   X11Error { error_kind: Match, error_code: 8, major_opcode: 73, GetImage }
+// 库内给的开关是 CUA_DRIVER_RS_ENABLE_WAYLAND=1（原文：
+//   "Pure Wayland session: opt into the experimental Wayland backend by setting
+//    CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."）
+//
+// 关键实测：这个变量不是「加载 .so 时读一次」，而是在每次 create/抓屏时重新
+// 读进程 environ —— 先 import native、之后再 setenv，仍然生效。所以在插件
+// apply() 里直接设上就行，不必重启 DSH，也不必动桌面项或 start.sh。
+//
+// 打开后 CUA 的降级链是 ext-image-copy-capture-v1 → zwlr-screencopy → grim，
+// GNOME 不提供前两个协议（libmutter 里零命中），所以最终落到 grim，而本机
+// ~/.local/bin/grim 是通往 wayland-grab 的垫片 —— 整条路都不落盘。
+function armCuaWayland() {
+  if (process.env.CUA_DRIVER_RS_ENABLE_WAYLAND === '1') return 'already'
+  process.env.CUA_DRIVER_RS_ENABLE_WAYLAND = '1'
+  return 'set'
+}
+const ARMED_CUA = armCuaWayland()
 
 // ── 后端进程 ────────────────────────────────────────────────────────────────
 
@@ -207,32 +230,138 @@ const shotOutput = {
 
 const shots = new Map()
 
-/** 把 JPEG 交给附件库；拿不到就退回文件，别让截图功能整个挂掉 */
-async function deliver(ctx, data, name, note) {
+/**
+ * 截图落盘目录。存在的唯一理由：附件库只回一个 sha256 引用（
+ * `~/.dsh/attachments/v1/objects/ab/abcd…`，无扩展名、按内容寻址），
+ * 那个字符串对模型等于不可用 —— 不能 read_image、不能交给 PIL/opencv、
+ * 不能当参数传给别的命令行工具。所以每次截图都先写一份带名字、带扩展名、
+ * 带时间戳的副本到这里，并把**这个路径**写进返回文本。
+ */
+const SHOTS_DIR = process.env.DSH_WAYLAND_SHOTS
+  || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'shots')
+const LATEST = path.join(SHOTS_DIR, 'latest.jpg')
+
+let shotSeq = 0
+const pad2 = (n) => String(n).padStart(2, '0')
+
+/** 写一份可寻址的截图副本，返回绝对路径；`latest.jpg` 永远指向最近一张 */
+const SHOTS_KEEP = Number(process.env.DSH_WAYLAND_SHOTS_KEEP || 400)
+
+function saveShotFile(data, tag) {
+  const now = new Date()
+  const day = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`
+  const dir = path.join(SHOTS_DIR, day)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const stamp = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`
+  const slug = String(tag || 'shot').replace(/[^\w\u4e00-\u9fa5-]+/gu, '_').slice(0, 24)
+  const file = path.join(dir, `${stamp}-${String(++shotSeq).padStart(3, '0')}-${slug}.jpg`)
+  fs.writeFileSync(file, data, { mode: 0o600 })
+  try {
+    fs.rmSync(LATEST, { force: true })
+    fs.symlinkSync(file, LATEST)
+  } catch {
+    // 文件系统不支持软链就写一份真副本，latest.jpg 的承诺不能落空
+    try { fs.writeFileSync(LATEST, data, { mode: 0o600 }) } catch {}
+  }
+  pruneShots()
+  return file
+}
+
+/** 只留最近 SHOTS_KEEP 张，按天目录从旧到新删 —— 长期跑别把盘塞满 */
+function pruneShots() {
+  let all = []
+  try {
+    for (const d of fs.readdirSync(SHOTS_DIR, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue
+      const dir = path.join(SHOTS_DIR, d.name)
+      for (const f of fs.readdirSync(dir)) {
+        if (f.endsWith('.jpg')) all.push(path.join(dir, f))
+      }
+    }
+  } catch { return }
+  if (all.length <= SHOTS_KEEP) return
+  all.sort()
+  for (const f of all.slice(0, all.length - SHOTS_KEEP)) {
+    try { fs.unlinkSync(f) } catch {}
+  }
+}
+
+/** 把「图在哪」拼进返回文本 —— 这是模型唯一能看到文字的地方 */
+function withPath(note, file, obj, opt = {}) {
+  if (file) {
+    return [
+      note,
+      `图文件：${file}`,
+      obj ? `（附件对象：${obj}；最近一张固定是 ${LATEST}）` : `（最近一张固定是 ${LATEST}）`,
+    ].filter(Boolean).join('\n')
+  }
+  // 没落盘的图照样能看（走附件渲染），只是手上没有路径。
+  // 这行是为了让模型知道「要文件就再喊一声 save:true」，而不是以为图丢了。
+  return [
+    note,
+    opt.noSaveNote || '（本次未落盘：需要可寻址的文件路径就传 save:true）',
+  ].filter(Boolean).join('\n')
+}
+
+/**
+ * 把 JPEG 交给附件库渲染；按 opts.save 决定是否落一份可寻址文件。
+ *
+ * 为什么默认不再无脑落盘：动作后的预览图（wayland_act）是**高频、一次性**的 ——
+ * 一串点击每步都回一张，全是看完就扔，落盘纯属白烧 IO 和磁盘。真正需要文件路径的
+ * 是「我要拿这张图去做别的事」那一刻，也就是 wayland_screenshot / 明确传 save:true。
+ * 所以：截图工具落盘，动作预览不落盘，要文件时随时喊一声。
+ * 唯一例外是附件库也失败 —— 那时不落盘模型就彻底看不到图了，兜底必须落。
+ */
+async function deliver(ctx, data, name, note, opts = {}) {
+  const save = opts.save !== false
+  let file = ''
+  if (save) { try { file = saveShotFile(data, name) } catch {} }
   const attachments = ctx.get('attachments')
   if (attachments) {
     try {
       const [ref] = await attachments.saveImages([{
         data,
         mediaType: 'image/jpeg',
-        name: name || `screen-${Date.now()}.jpg`,
+        name: name ? `${name}.jpg` : `screen-${Date.now()}.jpg`,
       }])
       const token = crypto.randomUUID()
       shots.set(token, ref)
       if (shots.size > 20) shots.delete(shots.keys().next().value)
-      return { text: note, token }
+      let obj = ''
+      try { obj = attachments.imageHostPath?.(ref) || '' } catch {}
+      return { text: withPath(note, file, obj, opts), token }
     } catch {}
   }
-  const file = path.join(os.tmpdir(), `dsh-wayland-${Date.now()}.jpg`)
-  fs.writeFileSync(file, data, { mode: 0o600 })
-  return { text: `${note}\n（附件库不可用，已存到 ${file}，可以用 read_image 看）`, token: '' }
+  // 附件库挂了：此时不落盘就等于图彻底消失，兜底必须写
+  let fb = file
+  if (!fb) {
+    try { fb = saveShotFile(data, name) } catch {
+      fb = path.join(os.tmpdir(), `dsh-wayland-${Date.now()}.jpg`)
+      try { fs.writeFileSync(fb, data, { mode: 0o600 }) } catch { fb = '' }
+    }
+  }
+  return { text: withPath(note, fb, '', opts), token: '' }
 }
 
 /**
  * 交出去的图宽超过这个数，宿主会自己降采样 —— 放大到超过它等于先放大再被压回来，
  * 比不放大更糊。所以本地就把宽度夹在这条线以内。
  */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * 交出去的图宽超过这个数，宿主会自己降采样 —— 放大到超过它等于先放大再被压回来，
+ * 比不放大更糊。所以本地就把宽度夹在这条线以内。
+ */
 const HOST_MAX_W = 1600
+
+/**
+ * 「这张没落盘」的统一说法。必须说出来 —— 否则模型看到图没带路径，
+ * 会以为工具坏了或者图丢了，然后去翻 /tmp 找不存在的文件。
+ * 把下一步告诉它：要文件就传 save:true。
+ */
+const NO_SAVE_NOTE =
+  '（本次未落盘：需要可寻址的文件路径就传 save:true）'
 
 /**
  * 讲清楚「这张图」和「逻辑坐标」怎么换算 —— 用户最容易踩的坑就是拿图上的像素
@@ -319,8 +448,15 @@ export function apply(ctx) {
     defineTool({
       name: 'wayland_screenshot',
       description:
-        '截当前屏幕，图片直接给你看。屏幕静止时取的是缓存帧（约 2ms），刚操作过则是操作后的新画面。' +
+        '截当前屏幕，图片直接给你看。**图上默认画着逻辑坐标刻度**（细红线，每 100 一格，' +
+        '沿上边/左边标数字）：想看哪儿，扫一眼刻度直接读出坐标喂给 wayland_click_text / wayland_act，' +
+        '不用从图上像素换算 —— 这是定位最省事也最准的路子。要干净的图传 grid: false。 屏幕静止时取的是缓存帧（约 2ms），刚操作过则是操作后的新画面。' +
         'region 可以只截一块（省 token，也更清楚）。' +
+        '**默认不落盘**（落盘纯烧 IO，看图的场景占绝大多数）。' +
+        '需要文件（存档、喂脚本、像素比对）就传 save:true：路径写在返回文本的「图文件：」那行，' +
+        '目录 ~/.dsh/shots/<日期>/，最近一张永远是 ~/.dsh/shots/latest.jpg，' +
+        '落下的就是上下文里这一张（同尺寸同内容，不会跟看到的对不上）。' +
+        '还可以用 tag 给文件名加个标记，事后好找。\n' +
         '纯看文字用 wayland_read 更省，按文字点用 wayland_click_text 更快。\n' +
         '**网页内容别用这个**：浏览器里的东西优先用 browser_* 工具（browser_read / browser_screenshot / ' +
         'browser_click / browser_nav 等），它们读 DOM、拿真实文本、点元素不靠 OCR，又快又准。' +
@@ -350,6 +486,21 @@ export function apply(ctx) {
             '所以夹住是为了不让它白糊一遍',
         },
         maxWidth: { type: 'integer', description: '宽度上限，默认 1600（宿主能收的上限，超了会被降采样）' },
+        grid: {
+          type: 'boolean',
+          description: '把逻辑坐标刻度画在图上（默认开）。刻度数字就是 wayland_click_text 能直接用的坐标，' +
+            '不用自己从图上像素换算。要一张干净的图（比如做视觉比对、存证）就传 false',
+        },
+        gridStep: { type: 'integer', description: '刻度间隔，逻辑像素，默认 100' },
+        save: {
+          type: 'boolean',
+          description: '把这张图落一份到磁盘并给出路径（默认 false）。' +
+            '要存档、要喂给别的脚本、要做像素比对时才传 true —— 落的就是你现在看到的这张',
+        },
+        tag: {
+          type: 'string',
+          description: '落盘时的文件名标记（save:true 才用得上），比如 before-click、evidence-1',
+        },
         window: { type: 'string', description: 'text 模式：只在这个标题含该片段的窗口里找' },
         freshMs: { type: 'integer', description: '最多等多久去等一帧更新的画面（默认 150）' },
       },
@@ -366,9 +517,14 @@ export function apply(ctx) {
             freshMs: args.freshMs ?? 150,
           }, 60000)
           const { buf, kb } = unpack(r)
-          return deliver(ctx, buf, null,
+          const warn = r.verify && r.verify.ok === false
+            ? `\n⚠️ 裁到的那块里没读到「${args.text}」，读到的是「${r.verify.got}」`
+              + `\n（坐标和帧对不上了——画面在定位之后变过。改用 wayland_screenshot 的 region 直接截，或重试一次）`
+            : ''
+          return deliver(ctx, buf, args.tag || `text-${String(args.text).slice(0, 12)}`,
             `「${r.text}」那块（图 ${r.size?.[0]}×${r.size?.[1]}，放大 ${r.scale ?? 1} 倍，` +
-            `${kb}KB，帧龄 ${r.ageMs}ms）— ${SIZE_NOTE(r)}`)
+            `${kb}KB，帧龄 ${r.ageMs}ms）— ${SIZE_NOTE(r)}${warn}`,
+            { save: args.save === true, noSaveNote: NO_SAVE_NOTE })
         }
         if (args.region) {
           const r = await rpc('shot_crop', {
@@ -377,13 +533,17 @@ export function apply(ctx) {
             scale: args.scale ?? 1,
             maxWidth: args.maxWidth ?? HOST_MAX_W,
             freshMs: args.freshMs ?? 150,
+            grid: args.grid,
+            gridStep: args.gridStep,
           })
           const { buf, kb } = unpack(r)
           const shrunk = r.scale && r.scale < (args.scale ?? 1) && (args.scale ?? 1) > 1
             ? `（要的 ${args.scale} 倍被夹到 ${r.scale} 倍：再大交出去也会被宿主降采样）`
             : ''
-          return deliver(ctx, buf, null,
-            `截图（局部 ${args.region.w}×${args.region.h}，${kb}KB，帧龄 ${r.ageMs}ms）${shrunk} — ${SIZE_NOTE(r)}`)
+          return deliver(ctx, buf, args.tag || `region-${args.region.x}_${args.region.y}`,
+            `截图（局部 ${args.region.w}×${args.region.h}，${kb}KB，帧龄 ${r.ageMs}ms）${shrunk} — ${SIZE_NOTE(r)}` +
+            (r.note ? `\n${r.note}` : ''),
+            { save: args.save === true, noSaveNote: NO_SAVE_NOTE })
         }
         // 要缩放时先拿原图（maxWidth 0），否则后端默认缩到 1536 宽、再缩一次
         // 就是缩小两遍，细节白白丢掉。
@@ -391,6 +551,8 @@ export function apply(ctx) {
         let r = await rpc('shot', {
           freshMs: args.freshMs ?? 150,
           maxWidth: wantScale !== 1 ? 0 : (args.maxWidth ?? 1536),
+          grid: args.grid,
+          gridStep: args.gridStep,
         })
         let { buf, kb } = unpack(r)
         let extra = ''
@@ -401,12 +563,21 @@ export function apply(ctx) {
           let eff = wantScale
           if (wantScale > 1 && srcW > 0 && srcW * wantScale > cap) eff = cap / srcW
           if (eff !== 1) {
-            // 缩放交给 ImageMagick：这里不值得为一次缩放拉起 PIL
+            // 缩放交给 daemon 那侧的 PIL：本机没有 ImageMagick（`magick`），
+            // 以前 spawn('magick') 静默失败，缩放分支等于死代码。
             const tmp = path.join(os.tmpdir(), `dsh-wl-s-${process.pid}-${Date.now()}.jpg`)
+            const out = tmp.replace(/\.jpg$/, `-x${eff.toFixed(4)}.jpg`)
             fs.writeFileSync(tmp, buf)
-            const out = tmp.replace('.jpg', `-x${eff}.jpg`)
             await new Promise((res) => {
-              const c = spawn('magick', [tmp, '-resize', `${Math.round(eff * 100)}%`, out])
+              const c = spawn(PY, ['-c', [
+                'import sys',
+                'from PIL import Image',
+                'im = Image.open(sys.argv[1])',
+                'w, h = im.size',
+                'f = float(sys.argv[3])',
+                'im = im.convert("RGB").resize((max(1, round(w * f)), max(1, round(h * f))), Image.LANCZOS)',
+                'im.save(sys.argv[2], "JPEG", quality=92)',
+              ].join('\n'), tmp, out, String(eff)], { stdio: 'ignore' })
               c.on('exit', res)
               c.on('error', res)
             })
@@ -428,7 +599,10 @@ export function apply(ctx) {
               : `（要的 ${wantScale} 倍被夹到 ${eff.toFixed(2)} 倍）`
           }
         }
-        return deliver(ctx, buf, null, `截图（${kb}KB，帧龄 ${r.ageMs}ms）${extra} — ${SIZE_NOTE(r)}`)
+        return deliver(ctx, buf, args.tag || 'full',
+          `截图（${kb}KB，帧龄 ${r.ageMs}ms）${extra} — ${SIZE_NOTE(r)}` +
+          (r.note ? `\n${r.note}` : ''),
+          { save: args.save === true, noSaveNote: NO_SAVE_NOTE })
       },
     }),
 
@@ -513,6 +687,7 @@ export function apply(ctx) {
         '一次做一串操作，只回最终截图。这是主力工具：点输入框、打字、回车、再点按钮，一次调用全干完，' +
         '不用一步步来。步骤在本地连续执行，不产生额外往返。\n' +
         '坐标用截图里看到的逻辑像素。shot=false 可以不要截图（纯键盘操作时更快）。\n' +
+        '结果图**不落盘**（高频、看完就扔，落盘纯烧 IO）；真要留下这一张就传 save:true。\n' +
         '**浏览器里的操作别用这个**：先用 browser_* 工具（browser_nav / browser_click / browser_input / ' +
         'browser_read），它们直接操作 DOM，不靠坐标也不靠 OCR；只有在浏览器工具接不上时才退到点坐标。\n' +
         '例子：[{op:"click",x:400,y:60},{op:"type",text:"你好"},{op:"key",combo:"Return"}]',
@@ -529,6 +704,10 @@ export function apply(ctx) {
           description: 'clickText 步遇到屏幕共享授权弹窗时按哪一边，默认 true（共享/放行）',
         },
         maxWidth: { type: 'integer', description: '结果截图宽度上限，默认 1536；要原图给 0' },
+        grid: { type: 'boolean', description: '结果图上也画逻辑坐标刻度（默认开），要干净图传 false' },
+        gridStep: { type: 'integer', description: '刻度间隔，逻辑像素，默认 100' },
+        save: { type: 'boolean', description: '把这张结果图也落一份到磁盘并给出路径（默认 false，动作预览不落盘）' },
+        tag: { type: 'string', description: '落盘时的文件名标记（save:true 才用得上），比如 after-click' },
       },
       output: shotOutput,
       presentCall: present('Wayland act'),
@@ -541,12 +720,16 @@ export function apply(ctx) {
           freshMs: args.freshMs ?? 250,
           acceptShare: args.acceptShare ?? true,
           maxWidth: args.maxWidth ?? 1536,
+          grid: args.grid,
+          gridStep: args.gridStep,
         }, 120000)
         const did = (r.steps || []).join(' → ')
         if (args.shot === false) return { text: `已执行：${did}（${r.ms}ms）`, token: '' }
         const { buf, kb } = unpack(r)
-        return deliver(ctx, buf, null,
-          `已执行：${did}（动作 ${r.ms}ms，${kb}KB，帧龄 ${r.ageMs}ms）`)
+        return deliver(ctx, buf, args.tag || 'act',
+          `已执行：${did}（动作 ${r.ms}ms，${kb}KB，帧龄 ${r.ageMs}ms）` +
+          (r.note ? `\n${r.note}` : ''),
+          { save: args.save === true, noSaveNote: '（动作预览不落盘；需要文件路径就传 save:true）' })
       },
     }),
 
@@ -556,6 +739,10 @@ export function apply(ctx) {
         '按屏幕上的文字点：识别 → 找到那段字 → 点它中心。不用先截图猜坐标。' +
         '找到多个时用 nth 选第几个（按从上到下、从左到右）。' +
         '当前视野没有就自己翻页继续找；要翻的是某个窗口里的内容时，用 window 给它标题字样。\n' +
+        '**它是 OCR 驱动的，认中文还行、认图标不行，坐标也可能偏几十像素**。' +
+        '所以两种情形别用它：① 目标是图标/开关/视频画面里的一块（没有文字，OCR 根本读不到）；' +
+        '② 你已经在截图上看到了确切位置 —— 那就直接按刻度读坐标，用 wayland_act 的 ' +
+        '{op:"click",x,y} 点过去，比让 OCR 先认一遍再点更准也更快。\n' +
         '**网页里的元素别用这个**：用 browser_click（要真实鼠标事件时）或 browser_eval，它们按 DOM 找元素，' +
         '不受字号、颜色、OCR 识别率影响。这个工具给原生窗口用。',
       parameters: {
@@ -687,6 +874,7 @@ export function apply(ctx) {
             `坐标空间：${r.logical?.join('×') ?? '?'}（逻辑）/ ${r.physical?.join('×') ?? '?'}（物理），缩放 ${Number(r.scale).toFixed(3)}`,
             `PipeWire 节点：${r.node ?? '-'}，已收 ${r.frames} 帧`,
             `JPEG 质量：${r.quality}`,
+            `截图落盘目录：${SHOTS_DIR}（最近一张 ${LATEST}）`,
             `后端进程：${proc ? proc.pid : '未启动'}，运行 ${Math.round((Date.now() - bootedAt) / 1000)}s`,
             agents.length
               ? `本机远控在跑：${agents.map((a) => `${a.agent}(pid ${a.pid})`).join('、')}`
@@ -758,6 +946,149 @@ export function apply(ctx) {
     }),
   ]
 
+  // ── 抓图链路自检 ──────────────────────────────────────────────────────────
+  // 这张机器上最容易坏的是「抓图链路」：lockdown 一开，Shell.Screenshot 与
+  // portal Screenshot 全废，只剩内存流；CUA 又默认走 X11 后端。链路坏了
+  // 表现成各种莫名其妙的报错，所以给个一眼看穿的自检工具。
+  tools.push(defineTool({
+    name: 'wayland_doctor',
+    description:
+      '自检抓图链路：报告 GNOME lockdown 状态、本插件后端是否活着、CUA 的 Wayland 开关、' +
+      'grim/gnome-screenshot 垫片是否就位，并实地各截一张验证。' +
+      '**抓图报错时先跑这个**，比逐个手工排查快得多。',
+    parameters: {
+      live: {
+        type: 'boolean',
+        description: '是否真的各截一张做实测（默认 true）。设 false 只查配置，不消耗抓屏',
+      },
+    },
+    output: textOutput,
+    presentCall: present('截图链路自检'),
+    async execute(args) {
+      const live = args.live !== false
+      const lines = []
+      const add = (ok, label, detail) => {
+        lines.push(`${ok ? '✅' : '❌'} ${label}${detail ? ' — ' + detail : ''}`)
+        return ok
+      }
+
+      // 1. lockdown 状态
+      let lock = 'unknown'
+      try {
+        lock = execFileSync('gsettings',
+          ['get', 'org.gnome.desktop.lockdown', 'disable-save-to-disk'],
+          { encoding: 'utf8', timeout: 5000 }).trim()
+      } catch {}
+      lines.push(`ℹ️ disable-save-to-disk = ${lock}` +
+        (lock === 'true' ? '（已开启：Shell.Screenshot / portal Screenshot 全废，只能用内存流）' : ''))
+
+      // 2. 本插件后端 —— 先探一次把进程拉起来，否则这里永远读到「没起」
+      let backErr = null
+      try { await rpc('status', {}, 15000) } catch (e) { backErr = e }
+      add(!backErr, 'wayland 后端', backErr
+        ? `起不来: ${backErr && backErr.message}`
+        : `进程 ${proc?.pid ?? '?'} 在跑`)
+
+      // 3. CUA 开关
+      add(process.env.CUA_DRIVER_RS_ENABLE_WAYLAND === '1',
+        'CUA_DRIVER_RS_ENABLE_WAYLAND',
+        process.env.CUA_DRIVER_RS_ENABLE_WAYLAND === '1'
+          ? '已设 —— computer-use 走 Wayland 后端'
+          : '未设 —— computer-use 会退到 X11，必定 X11Error{opcode:73 GetImage}')
+
+      // 4. 垫片
+      for (const [bin, why] of [
+        ['grim', 'CUA Wayland 降级链最后一环，缺了会挂死'],
+        ['gnome-screenshot', 'PIL.ImageGrab 降级链第一环'],
+        ['wayland-grab', '本插件与所有垫片的真正实现'],
+      ]) {
+        let p = ''
+        try { p = execFileSync('which', [bin], { encoding: 'utf8', timeout: 5000 }).trim() } catch {}
+        add(!!p, bin, p ? `→ ${p}` : `不在 PATH（${why}）`)
+      }
+
+      // 4.5 落盘目录可写 —— 抓图能成但模型拿不到路径，几乎都是这一层坏了
+      {
+        let ok = false
+        let why = ''
+        try {
+          fs.mkdirSync(SHOTS_DIR, { recursive: true, mode: 0o700 })
+          const t = path.join(SHOTS_DIR, `.probe-${process.pid}`)
+          fs.writeFileSync(t, 'ok')
+          fs.unlinkSync(t)
+          ok = true
+          why = `可写；只在 save:true 时落盘，最近一张 ${LATEST}`
+        } catch (e) {
+          why = `不可写: ${e && e.message}（截图仍能看，但模型拿不到路径）`
+        }
+        add(ok, '截图落盘目录', `${SHOTS_DIR} — ${why}`)
+      }
+
+      // 5. 实地实测
+      if (live) {
+        const t0 = Date.now()
+        try {
+          const r = await rpc('shot', { maxWidth: 400 }, 30000)
+          const data = Buffer.from(r.data || '', 'base64')
+          const kb = Math.round(data.length / 1024)
+          // doctor 要证明「落盘这条链是通的」，所以这里显式存一份（截图工具本身已不默认落盘）
+          let probe = ''
+          try { probe = saveShotFile(data, 'doctor') } catch {}
+          add(!!r.data, '实测截图', `${r.size?.[0]}×${r.size?.[1]}，${kb}KB，${Date.now() - t0}ms`
+            + (probe ? `，落在 ${probe}` : '')
+            + (r.grid ? `，已画刻度（每 ${r.gridStep} 一格）` : '，未画刻度'))
+        } catch (e) {
+          add(false, '实测截图', `失败: ${e && e.message}`)
+        }
+
+        // CUA 单独实测：只在开关已设时做，否则必然是那声 X11Error
+        if (process.env.CUA_DRIVER_RS_ENABLE_WAYLAND === '1') {
+          const drv = path.join(os.homedir(), '.local/share/dsh-cua/node_modules/@trycua/cua-driver/dist/index.js')
+          if (fs.existsSync(drv)) {
+            const t1 = Date.now()
+            // 用异步 spawn：同步等 90s 会把整个 DSH 主进程卡住
+            const j = await new Promise((resolve) => {
+              let buf = ''
+              let done = false
+              const finish = (v) => { if (!done) { done = true; resolve(v) } }
+              let cp
+              try {
+                cp = spawn(process.execPath, [path.join(HERE, 'lib', 'cua-probe.mjs'), drv], {
+                  env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                })
+              } catch (e) {
+                return finish({ ok: false, error: `spawn 失败: ${e && e.message}` })
+              }
+              cp.stdout.on('data', (d) => { buf += d })
+              cp.stderr.on('data', () => {})
+              const timer = setTimeout(() => {
+                try { cp.kill('SIGKILL') } catch {}
+                finish({ ok: false, error: '探针超时 90s（多半是 grim 垫片不在，CUA 降级链挂住）' })
+              }, 90000)
+              cp.on('error', (e) => { clearTimeout(timer); finish({ ok: false, error: `探针启动异常: ${e.message}` }) })
+              cp.on('close', () => {
+                clearTimeout(timer)
+                const line = buf.trim().split('\n').filter(Boolean).pop() || ''
+                try { finish(JSON.parse(line)) }
+                catch { finish({ ok: false, error: `探针输出无法解析: ${line.slice(0, 160)}` }) }
+              })
+            })
+            add(j.ok, 'CUA 实测', j.ok
+              ? `${j.width}×${j.height}，${Math.round(j.bytes / 1024)}KB，${Date.now() - t1}ms`
+              : String(j.error || '').slice(0, 160))
+          } else {
+            lines.push('ℹ️ CUA SDK 不在 ~/.local/share/dsh-cua，跳过实测')
+          }
+        }
+      }
+
+      const bad = lines.filter((l) => l.startsWith('❌')).length
+      lines.push(bad === 0 ? '\n全部通道正常。' : `\n有 ${bad} 项异常，见上面 ❌ 行。`)
+      return { text: lines.join('\n') }
+    },
+  }))
+
   for (const tool of tools) {
     try {
       ctx.tools.register(tool)
@@ -767,6 +1098,9 @@ export function apply(ctx) {
     }
   }
   trace(`已注册 ${tools.length} 个工具: ${tools.map((t) => t.name).join(', ')}`)
+  trace(ARMED_CUA === 'set'
+    ? 'CUA_DRIVER_RS_ENABLE_WAYLAND=1 已注入（本进程 environ），computer-use 抓屏改走 Wayland 后端'
+    : 'CUA_DRIVER_RS_ENABLE_WAYLAND 已由外部环境提供，未覆盖')
 
   // 插件卸载时收掉后端，别留孤儿子进程
   const stop = () => killDaemon()

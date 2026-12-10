@@ -41,6 +41,101 @@ OCR 是唯一的大头，所以做了两层省：同一参数 + 画面没被我�
 下面这张是 `wayland_read` 的产物：图上每个框都是 OCR 认出的文字，框左上角的
 `文字 @x,y` 就是可以直接喂给 `wayland_act` 的 `click` 的逻辑坐标。
 
+## 为什么 GNOME 禁了截图落盘之后还抓得到
+
+GNOME 有个开关：
+
+```sh
+gsettings set org.gnome.desktop.lockdown disable-save-to-disk true
+```
+
+开了它之后，**所有「把截图存到某个路径」的入口全部封死**，而且是彻底封死 ——
+不是权限问题，是 Shell 直接拒绝执行：
+
+```
+org.gnome.Shell.Screenshot.Screenshot(...)
+→ GDBus.Error:...Code14: Saving to disk is disabled
+```
+
+连 xdg-desktop-portal 的 `org.freedesktop.portal.Screenshot` 也一起死，因为它只是
+把活转给同一个 Shell 方法（`dbus-monitor` 里能直接看到 portal 转调 Shell 后
+立刻收到同一句话，然后 request 对象被回收，`Response` 信号永不发出 —— 调用方
+表现为**永远等不到回调**，比报错更难查）。
+
+死掉的路径清单（都实测过）：
+
+| 路径 | 结果 |
+| --- | --- |
+| `org.gnome.Shell.Screenshot.Screenshot` / `ScreenshotArea` | `Saving to disk is disabled` |
+| `org.freedesktop.portal.Screenshot` | 拿到 handle，`Response` 永不发出 |
+| `PIL.ImageGrab.grab()`（XCB 直连） | `OSError: X get_image failed: error 8 (73, 0, 1041)` |
+| `import -window root` / `xwd` | 抓不到 root（XWayland 下无窗口尺寸） |
+
+**本插件不受影响**，因为它抓屏走的是完全另一条路：
+
+```
+org.gnome.Mutter.ScreenCast  →  PipeWire 视频流  →  GStreamer jpegenc  →  内存里的 Buffer
+```
+
+Mutter 把画面编成视频帧推给 PipeWire，**Shell 从头到尾没有往磁盘写任何东西**，
+所以 `disable-save-to-disk` 管不到这条链路。这不是绕过，是这个开关本来就只管
+「Shell 的截图存盘功能」。
+
+### DSH 自带的 computer-use 也要单独救
+
+DSH 的 `computer_use` / `get_desktop_state` 用的是另一个 native 库
+（`@trycua/cua-driver`），它**默认走 X11 后端**（XWayland `GetImage`），纯 Wayland
+会话下必定失败，报：
+
+```
+X11Error { error_kind: Match, error_code: 8, sequence: 2,
+           bad_value: 1041, minor_opcode: 0, major_opcode: 73,
+           request_name: Some("GetImage") }
+```
+
+库内给的开关（`strings libcua_driver_sdk.so` 原文）：
+
+> Pure Wayland session: opt into the experimental Wayland backend by setting
+> `CUA_DRIVER_RS_ENABLE_WAYLAND=1`, or run the target under XWayland.
+
+**本插件在加载时会自己把这个变量设进进程 environ**，所以你不需要改桌面项、
+不需要改 `start.sh`、也不需要重启 DSH：插件 `apply()` 里设完，下一次
+`computer_use` 抓屏就走 Wayland 后端了。
+
+之所以能做到「不用重启」，是因为实测该变量**不是加载 `.so` 时读一次**，而是
+每次抓屏重新读进程 environ。验证过：先 `import` native 库、之后再 setenv，
+`getDesktopState()` 依然返回 `isError: false`，正常出 2560×1600 的图。
+
+打开后 CUA 的降级链是：
+
+```
+ext-image-copy-capture-v1  →  zwlr-screencopy_manager_v1  →  grim
+```
+
+GNOME 两个协议都不提供（`libmutter-18.so.0` 里零命中），所以最终落到 `grim`。
+本机 `~/.local/bin/grim` 是个通往 `wayland-grab` 的垫片，于是整条路仍然不落盘。
+
+### 三个垫片
+
+`~/.local/bin/` 下三个 bash 垫片，全部转发到同一个实现（`wayland-grab`）：
+
+| 垫片 | 救活谁 |
+| --- | --- |
+| `grim` | CUA 的 Wayland 降级链最后一环（缺了 CUA 会挂死，实测 60s 无响应） |
+| `gnome-screenshot` | `PIL.ImageGrab`（它按 `gnome-screenshot` → `grim` → `spectacle` 顺序探测，垫片在 PATH 第 1 位即被选中） |
+| `wayland-grab` | 本体：Mutter ScreenCast → PipeWire → jpegenc → Buffer |
+
+任何别的工具想抓屏，只要能调到这三个名字里的任意一个，就都能用。
+
+### 状态自检
+
+```sh
+~/.local/bin/dsh-shot-check     # 五条通道挨个实测
+```
+
+DSH 会话里也可以直接调 `wayland_doctor` 工具，它会把 lockdown 状态、后端、
+CUA 开关、垫片、实测截图一次性列出来。**抓图报错时先跑它**。
+
 ## 安装
 
 ```sh
@@ -60,15 +155,16 @@ DSH 的 HMR 会自动热载新的 patch，不用重启。**唯一的例外**：`
 
 | 工具 | 作用 |
 | --- | --- |
-| `wayland_screenshot` | 截图。`text` 按文字截图（不用猜坐标）、`region` 局部、`scale` 缩放、`maxWidth` 限宽（默认 1536；局部图默认 1600，因为宿主超过 1600 会自己降采样，放大到更大等于白糊一遍）。返回的说明里带「图上一点换回逻辑坐标」的公式 |
+| `wayland_screenshot` | 截图。**图上默认画逻辑坐标刻度**（`grid: false` 关掉），扫一眼刻度就能读坐标喂给 `wayland_act`。`text` 按文字截图（不用猜坐标）、`region` 局部、`scale` 缩放、`maxWidth` 限宽、`save` 落盘（默认 false）、`tag` 文件名标记 |
 | `wayland_read` | OCR 读出屏幕上的文字，`contains` 过滤，`coords: true` 才带坐标 |
 | `wayland_windows` | 列窗口标题 + 矩形 + 焦点标记（AT-SPI） |
-| `wayland_act` | **主力**：一次调用跑一串动作，只回一张最终截图 |
+| `wayland_act` | **主力**：一次调用跑一串动作，只回一张最终截图（同样带刻度；`save: true` 才落盘） |
 | `wayland_click_text` | 按文字找并点击（不用自己猜坐标）；找不到自动翻页，`window` 指定翻哪个窗口，`acceptShare` 决定授权框按哪一边 |
 | `wayland_dialogs` | 查/关挡在最前面的屏幕共享授权弹窗（`close: true`；`accept` 默认 true 按「共享」放行，设 false 才按「取消」） |
 | `wayland_key` | 按组合键，如 `ctrl+a`、`super+Return` |
 | `wayland_launch` | 启动程序；**已经在跑就不再开新的**（不然 QQ 会开新窗口重新登录），`force: true` 才强开 |
 | `wayland_status` | 自检；`reset: true` 重建会话 |
+| `wayland_doctor` | 抓图链路体检：lockdown 状态、后端进程、CUA 的 Wayland 开关、三个垫片是否就位，并实地各截一张。**抓图报错时先跑这个** |
 
 `wayland_act` 的 step 支持：`click` `clickText` `type` `key` `move` `scroll`
 `wait` `waitText` `launch` `sleep`，每步可带 `settleMs`。能用批量就别逐步来 ——
@@ -158,14 +254,67 @@ needle 形如 `LINE 150`（首词是 `line` 或纯数字）时还有两道**行�
 对外一律是**逻辑像素**（本机 1536×960；你的机器按实际缩放），内部乘 scale 换成物理像素
 给 Mutter。OCR 出来的坐标和 `wayland_windows` 的矩形都是同一套，可以直接互相喂。
 
-**图上的像素不是逻辑像素**。整屏图默认缩到 1536 或 1600 宽，而逻辑宽也是 1536，看着像
-1:1，但换一台机器（或换个 `maxWidth`）就不是了。`wayland_screenshot` 的返回文案里会写
-清楚「这张图覆盖逻辑 x=..y=..，图上一点 (px,py) 换成逻辑坐标 = (…, …)」，照那个算。
-**别拿图上的像素当坐标去点** —— 这是最容易犯的错。
+### 刻度画在图上，别自己换算
+
+这是最省事也最准的定位方式：**每张截图默认画着逻辑坐标刻度** —— 每 100 逻辑像素一条
+半透明细红线，沿上边标横向刻度、沿左边标纵向刻度，黑底绿字的数字就是逻辑坐标本身。
+
+模型看图很准，但**换算坐标一直不准**：整屏图默认缩到 1536 或 1600 宽，而逻辑宽也是
+1536，看着像 1:1，换台机器或改个 `maxWidth` 就不是了，中间还夹着 LANCZOS 重采样和
+JPEG 重编码。让它自己乘那个比例，十次里有两次会偏几十像素 —— 正好点空。
+
+把刻度画上去就把这道换算整条删掉了：扫一眼目标落在哪两条线之间，直接读出逻辑坐标。
+局部裁剪图也画刻度，而且刻度**仍然是整屏绝对坐标**（不是从 0 开始），所以
+`region: {x:400,y:300,w:600,h:400}` 截出来的那块，图上标的还是 400/500/600，照样能
+直接喂给 `wayland_act` 的 `{op:"click",x,y}`。要一张干净的图（视觉比对、存证）传
+`grid: false`。
+
+代价是体积涨约 35%（实测 maxWidth 1536：开刻度 276KB / 关 208KB）。线是半透明的，
+压不住底下的字。
+
+**OCR 的坐标不可靠，别拿它当眼睛**：实测同一帧里「目录」被报成 x=42，实际 x≈15。
+差几十像素足够点空。OCR 只适合「这行字在不在」这类判断，要精确落点就按刻度读。
 
 **看不清某行字就别猜 region**：给 `wayland_screenshot` 传 `text: "那行字里的几个词"`，
 插件自己 OCR 定位、把那块抠出来按上限放大（实测底部统计行 126×37 逻辑像素的一块放大
-7.6 倍，字清清楚楚）。猜 y 坐标是没法猜准的 —— 你看的是缩过的图，图上的 y 不是逻辑 y。
+7.6 倍，字清清楚楚）。
+
+## 截图存在哪、什么时候存
+
+**默认不落盘。** 看图是绝大多数场景，落盘纯烧 IO 和磁盘；需要文件的时候你一定是
+明确知道的（存档、喂脚本、像素比对），那一刻传 `save: true` 就行。
+
+```js
+// 只看，不落盘
+wayland_screenshot({ region: { x: 0, y: 0, w: 800, h: 500 } })
+
+// 要文件：落盘并把路径写在返回文本里
+wayland_screenshot({ region: { x: 0, y: 0, w: 800, h: 500 }, save: true, tag: 'evidence-1' })
+```
+
+返回文本会多出一行：
+
+```
+图文件：/home/ganglith/.dsh/shots/2026-12-10/141850-001-evidence-1.jpg
+（附件对象：…；最近一张固定是 /home/ganglith/.dsh/shots/latest.jpg）
+```
+
+**为什么要专门落一份，而不是用附件库的引用**：DSH 附件库是内容寻址的，实际落在
+`~/.dsh/attachments/v1/objects/<sha256 前2位>/<sha256>` —— 没有扩展名、名字是一串哈希。
+那个字符串对模型等于不可用：不能 `read_image`、不能交给 PIL、不能当参数传给别的命令。
+所以另存一份**带日期、带序号、带标记、带扩展名**的副本，返回这个路径。
+
+- 目录：`~/.dsh/shots/<YYYY-MM-DD>/`，可用 `DSH_WAYLAND_SHOTS` 改
+- 命名：`<HHMMSS>-<序号3位>-<tag>.jpg`，tag 来自 `tag` 参数（默认按截图方式命名）
+- `latest.jpg` 永远是软链，恒指向最近一张 —— 想「刚才那张」不用记路径
+- 只留最近 400 张（`DSH_WAYLAND_SHOTS_KEEP`），超了按时间删最旧的
+- 权限 0600、目录 0700
+
+落下来的就是**上下文里这一张**：同尺寸同内容。实测 `save:true` 得到的文件是
+417×200，与模型看到的完全一致，不会出现「两张图对不上」。
+
+`wayland_act` 的 `save` 默认同样是 `false` —— 动作预览是最高频的，一串点击每步都
+回一张，全是看完就扔。
 
 ## 几个坑（都踩过，别再踩）
 
@@ -256,9 +405,18 @@ needle 形如 `LINE 150`（首词是 `line` 或纯数字）时还有两道**行�
   到手只剩 1600），所以「scale=3 看得更清」是假的 —— 先放大再缩回去，比不放大更糊。
   `shot_crop` 与 `wayland_screenshot` 现在都把输出宽夹在 `DSH_WAYLAND_HOST_MAX_W`
   （1600）以内，夹了会在返回文案里说明。
-- **图上的像素不是逻辑坐标**。整屏图缩到 1600 宽时，图上 x=1000 对应逻辑 x≈960，
-  差 40px 就够点歪。`shot` / `shot_crop` 现在都回一个 `region` 字段（这张图覆盖的
-  逻辑矩形），`SIZE_NOTE` 会把它写成换算公式。
+- **图上的像素不是逻辑坐标 —— 所以现在把刻度画上去了**。整屏图缩到 1600 宽时，
+  图上 x=1000 对应逻辑 x≈960，差 40px 就够点歪。以前靠返回文案里的一句换算公式
+  （`逻辑 x = 0 + 图上px × 0.960`），但让模型每张图都乘对，实测十次有两次偏掉。
+  改成把刻度画进图里之后这道换算就没有了：读数就是坐标，`region` 字段留着给
+  程序化调用方用。
+- **OCR 的坐标不能当落点**。实测同一帧「目录」报 x=42、实际 x≈15。差几十像素足够
+  点空，而它还会把 `ALPHA` 读成 `ALPH.` + `LPHA` 两块。OCR 只用来判「这行字在不在」，
+  要精确落点按刻度读坐标。
+- **孤立工具不如一个开关**。曾经做过一个 `wayland_save_screenshot`（只落盘、不把图
+  进上下文），结论是没必要：不留证的时候根本不需要文件，要留证的时候通常就在看图。
+  合成 `wayland_screenshot({save: true})` 之后模型只要判「这张要不要留」，不用再判
+  「用哪个工具」。
 - **横扫扫到的按钮可能离文案很远**。全屏框的文案 cy≈30、按钮 cy≈913，用「按钮在
   文案下方 60~400px」的常规约束一定全被过滤掉。`_find_btn` 因此加了宽松兜底：不套
   位置约束，但要求那行**短得像个孤零零的按钮**（≤3 个词块、首词长度与目标词差 ≤2）。
@@ -296,6 +454,10 @@ ScreenCast 会话一旦建起来，pipeline 就一直是 PLAYING：pipewiresrc �
 | `DSH_WAYLAND_UPSCALE2_MIN` | `24` | 1 倍图读出几条以上就跳过 2 倍重跑（1 倍已经上百条时放大不会再认出什么） |
 | `DSH_WAYLAND_IDLE_TIMEOUT` | `20` | 闲置几秒后收掉 ScreenCast 会话（见上面「别常年挂着一路 165Hz 采集」） |
 | `DSH_WAYLAND_IDLE_EXIT` | `600` | 会话收掉后再闲多久就退出后端进程（`0` = 永不退出，常驻约 40MB） |
+| `DSH_WAYLAND_GRID` | `1` | 截图上画逻辑坐标刻度。设 `0` 全局关掉（也可以单次传 `grid: false`） |
+| `DSH_WAYLAND_GRID_STEP` | `100` | 刻度间隔（逻辑像素）。屏幕小可以调成 50，大屏可以调成 200 |
+| `DSH_WAYLAND_SHOTS` | `~/.dsh/shots` | 落盘目录（`save: true` 时才写） |
+| `DSH_WAYLAND_SHOTS_KEEP` | `400` | 落盘最多留几份，超了按时间删最旧的 |
 
 后端的 stderr 里带 ERROR/Traceback 的行会写到 `$TMPDIR/dsh-wayland-<uid>/daemon.log`。
 

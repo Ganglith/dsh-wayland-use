@@ -143,6 +143,9 @@ class Session:
         # click_text 点其中一个），第二次白等一遍。键里带 frame_seq，画面一变
         # 就自动失效，不会回旧结果。
         self._ocr_cache = {}
+        self._last_ocr_frame = None   # 上次 OCR 用的那一帧，坐标相对它成立
+        self._last_ocr_at = None
+        self._last_ocr_factor = 1.0
 
     # ── D-Bus 小工具 ────────────────────────────────────────────────────────
     def call(self, dest, path, iface, method, params=None, sig=None, timeout=10000):
@@ -341,6 +344,11 @@ class Session:
         self.logical = None
         self.physical = None
         self._ocr_cache = {}
+        # 上一次 OCR 是在哪一帧上做的。坐标永远相对这一帧成立，谁要拿坐标
+        # 去裁图就得裁它（见 ocr_frame()）。
+        self._last_ocr_frame = None
+        self._last_ocr_at = None
+        self._last_ocr_factor = 1.0
         for sid in self._subs:
             try:
                 self.bus.signal_unsubscribe(sid)
@@ -1352,6 +1360,13 @@ class Session:
             ent = self._ocr_cache.get(sig)
             if ent is not None and ent[1] >= self.action_at \
                     and time.monotonic() - ent[0] < 0.8:
+                # 连那一帧也一起还给调用方。坐标系是相对这帧像素算出来的，
+                # 谁要拿这些坐标去裁图就必须裁同一帧 —— 换一帧裁，
+                # 坐标就是一处悬空引用（见 shot_text 的历史 bug）。
+                if len(ent) >= 5:
+                    self._last_ocr_frame = ent[3]
+                    self._last_ocr_at = ent[1]
+                    self._last_ocr_factor = ent[4]
                 return [dict(i) for i in ent[2]]
         im = Image.open(io.BytesIO(data)).convert("RGB")
         lw, lh = self.logical or im.size
@@ -1406,10 +1421,30 @@ class Session:
                 self._ocr_image(im, langs[0], max(1.0, f),
                                 tiles=tiles, psm=psm), off, k, f)
         items.sort(key=lambda i: (round(i["y"] / 12), i["x"]))
+        # 记下这批坐标是在哪一帧上读出来的。坐标是相对这一帧的像素算的，
+        # 之后谁要拿它去裁图，必须裁同一帧 —— 否则画面一变就是拿旧坐标
+        # 新截图，裁出来的东西和命中的字毫无关系，而且看不出来。
+        self._last_ocr_frame = data
+        self._last_ocr_at = self.frame_at
+        self._last_ocr_factor = k
         if sig is not None:
             self._ocr_cache[sig] = (time.monotonic(), self.frame_at,
-                                    [dict(i) for i in items])
+                                    [dict(i) for i in items], data, k)
         return items
+
+    def ocr_frame(self, max_age_ms=2500):
+        """返回「上一次 OCR 所用的那一帧」，坐标正属于它。
+
+        拿不到或已经太旧（超过 max_age_ms）就返回 None，让调用方自己重取 ——
+        宁可多读一遍 OCR，也不要拿一张过期画面硬裁。
+        """
+        data = getattr(self, "_last_ocr_frame", None)
+        at = getattr(self, "_last_ocr_at", None)
+        if data is None or at is None:
+            return None
+        if (time.monotonic() - at) * 1000.0 > max_age_ms:
+            return None
+        return data
 
     def find_text(self, needle, lang=None, region=None, nth=0):
         """按文字找东西，便宜的先来，找不到再逐步加码。
@@ -2740,6 +2775,107 @@ def running_procs(names):
 S = Session()
 
 
+# ── 坐标网格叠加 ────────────────────────────────────────────────────────────
+# 存在的理由：模型看截图看得很准，**换算坐标却一直不准**。它知道「点登录按钮」，
+# 也知道按钮在图上哪儿，但要把图上像素换成逻辑坐标（图上 1600 宽 vs 逻辑 1536
+# 宽，中间还夹着一次缩放和 JPEG 重编码），它只能靠算 —— 每次都得算对，算错就
+# 点歪。让 OCR 报坐标也不行：这一版的 OCR 认中文还行、坐标误差能有几十像素
+# （实测「目录」被报成 x=42，实际 x≈15），而且它压根读不出没有文字的目标（图标、
+# 开关、视频画面里的一块）。
+#
+# 所以换个方向：既然模型读图准，就把坐标**画到图上**。每 100 逻辑像素一条细线、
+# 沿上边和左边标数字，模型扫一眼刻度就知道目标在哪两条线之间，直接读出逻辑
+# 坐标，不经过任何换算。线是半透明的红线（1px），压不住底下的字；数字是黑底
+# 绿字，在浅色和深色背景上都读得出。
+#
+# 这条路径与 OCR 无关，所以也顺带解决了 OCR 的所有老毛病：图标没有文字、
+# 彩色小字认不出、画面稀疏时吐不出东西 —— 网格一律有用。
+GRID_STEP = int(os.environ.get("DSH_WAYLAND_GRID_STEP", "100"))
+# 默认开。理由：定位不准是这个插件被投诉最多的点，而刻度是唯一不依赖
+# OCR、对所有目标（图标/开关/视频画面里的东西）都有效的手段。真要不
+# 刻度（比如要把截图交给别的模型做视觉比对），传 grid: false。
+GRID_DEFAULT = os.environ.get("DSH_WAYLAND_GRID", "1") not in ("0", "", "false", "no")
+
+
+def draw_grid(im, step=None, logical=None, origin=(0, 0)):
+    """在图上画出逻辑坐标刻度。im 是物理像素图，logical 是**这块图**的逻辑宽高。
+
+    origin 是这块图左上角在整屏里的逻辑坐标 —— 裁剪块传它，刻度数字就直接是
+    整屏的绝对逻辑坐标，模型读到的数字可以原样拿去点击，不用再做加法。
+
+    返回 (标注后的图, 说明文字)。
+    """
+    from PIL import Image, ImageDraw, ImageFont
+    step = int(step or GRID_STEP or 100)
+    lw, lh = (logical or im.size)
+    ox, oy = int(origin[0]), int(origin[1])
+    lw_i, lh_i = int(round(lw)), int(round(lh))   # range() 只吃整数
+    sx = im.width / float(lw)
+
+    # 画在 RGBA 图层上再合成：直接往 RGB 上画会盖住底下的字，
+    # 半透明合成只让线变淡，文字仍然透得出来。
+    layer = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    line = (255, 32, 32, 96)          # 细红线，压不实底下的内容
+    # 线画在「绝对坐标是 step 整数倍」的位置：起点从 origin 往上取整到 step
+    first_x = step * ((ox + step - 1) // step)
+    for lx in range(first_x, ox + lw_i, step):
+        px = int(round((lx - ox) * sx))
+        if 1 <= px < im.width - 1:
+            d.line([(px, 0), (px, im.height)], fill=line, width=1)
+    first_y = step * ((oy + step - 1) // step)
+    for ly in range(first_y, oy + lh_i, step):
+        py = int(round((ly - oy) * sx))
+        if 1 <= py < im.height - 1:
+            d.line([(0, py), (im.width, py)], fill=line, width=1)
+
+    # 刻度数字：字号取物理像素 22，缩图后还剩 13 左右，够读。
+    fsize = max(14, int(22 * max(1.0, sx / 1.6667)))
+    font = None
+    for cand in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        try:
+            font = ImageFont.truetype(cand, fsize)
+            break
+        except OSError:
+            continue
+    if font is None:
+        try:
+            font = ImageFont.load_default()
+        except Exception:
+            font = None
+
+    def tag(x, y, text):
+        """黑底绿字，浅色和深色背景上都读得出。"""
+        if font is None:
+            d.text((x + 2, y + 2), text, fill=(0, 255, 80, 255))
+            return
+        try:
+            tb = d.textbbox((0, 0), text, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        except Exception:
+            tw, th = 8 * len(text), fsize
+        d.rectangle([x - 1, y - 1, x + tw + 4, y + th + 5],
+                    fill=(0, 0, 0, 200))
+        d.text((x + 1, y + 1), text, fill=(0, 255, 80, 255), font=font)
+
+    # 上边标横向刻度（贴顶），左边标纵向刻度（贴左），都往里让开 2px
+    for lx in range(first_x, ox + lw_i, step):
+        px = int(round((lx - ox) * sx))
+        if 1 <= px and px + 60 < im.width:
+            tag(px + 2, 2, str(lx))
+    for ly in range(first_y, oy + lh_i, step):
+        py = int(round((ly - oy) * sx))
+        if 1 <= py and py + 24 < im.height:
+            tag(2, py + 1, str(ly))
+
+    out = Image.alpha_composite(im.convert("RGBA"), layer).convert("RGB")
+    note = ("刻度为整屏逻辑坐标（每 %d 一格）——图上标着「500」的那条竖线就是"
+            "逻辑 x=500，可直接用作 wayland_click_text / wayland_act 的坐标"
+            % step)
+    return out, note
+
+
 def shrink_jpeg(data, max_width, quality=92):
     """把一张 JPEG 缩到 max_width 宽，返回 (新数据, [实际宽, 实际高])。
 
@@ -2770,6 +2906,26 @@ def shrink_jpeg(data, max_width, quality=92):
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=quality)
     return buf.getvalue(), [max_width, nh]
+
+
+def float_shrink(data, max_width, quality=92):
+    """按浮点比例缩到 max_width 宽，返回 (新数据, [宽, 高])。
+
+    与 shrink_jpeg 的差别只在「不取整地算缩放比」这一件事上 —— 画刻度的时候
+    必须知道图到底是按什么比例缩的，否则刻度线和实际位置会整体偏一点，
+    而「偏一点」正是这个功能要消灭的东西。max_width <= 0 表示不缩。
+    """
+    import io
+    from PIL import Image
+    im = Image.open(io.BytesIO(data))
+    if not max_width or max_width <= 0 or im.width <= max_width:
+        return data, [im.width, im.height]
+    f = max_width / float(im.width)
+    im = im.resize((max_width, max(1, int(round(im.height * f)))),
+                   Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue(), [im.width, im.height]
 
 
 def b64(meta, data):
@@ -2832,10 +2988,27 @@ def handle(req):
         # 而模型看图的成本跟像素数走 —— 缩一半宽度，字节数掉到 1/4，文字照样
         # 认得清（真要抠小字用 region 截那一块，别整屏硬看）。`maxWidth: 0`
         # 可以要原图。
-        data, size = shrink_jpeg(data, int(a.get("maxWidth", 1536)))
+        grid = bool(a.get("grid", GRID_DEFAULT))
+        gw = int(a.get("gridStep", GRID_STEP) or GRID_STEP)
+        if grid:
+            # 先按浮点缩放到目标宽度，再画刻度 —— 顺序反了的话刻度会被
+            # 缩放一起缩掉，字号糊成一片。
+            data, size = float_shrink(data, int(a.get("maxWidth", 1536)))
+            from PIL import Image
+            import io as _io
+            im = Image.open(_io.BytesIO(data)).convert("RGB")
+            im, gnote = draw_grid(im, gw, S.logical)
+            buf = _io.BytesIO()
+            im.save(buf, format="JPEG", quality=92)
+            data = buf.getvalue()
+            size = [im.width, im.height]
+        else:
+            data, size = shrink_jpeg(data, int(a.get("maxWidth", 1536)))
+            gnote = ""
         return {"ok": True, "result": b64({
             "logical": S.logical, "physical": S.physical,
             "cursor": True, "ageMs": round(age, 1), "size": size,
+            "grid": grid, "gridStep": gw if grid else 0, "note": gnote,
             # 整屏图对应的逻辑坐标范围恒是整块屏，但明写出来，免得调用方
             # 拿图上的像素当逻辑坐标用（1600 宽的图 × 0.96 才是逻辑 x）。
             "region": [0, 0] + list(S.logical or []),
@@ -2918,7 +3091,14 @@ def handle(req):
     if m == "ocr":
         S.ensure()
         t0 = time.monotonic()
-        items = S.ocr(lang=a.get("lang"), region=a.get("region"))
+        # 这里必须把所有调参原样转下去。早先只转 lang/region，结果 langs、
+        # tiles、psm、upscale、cache 全被这一行吃掉：调用方传
+        # {"langs":["chi_sim"],"tiles":"1x1"} 与什么都不传拿到的是同一份结果，
+        # 参数静默失效，排查时看上去像「OCR 怎么调都一样烂」。
+        items = S.ocr(lang=a.get("lang"), region=a.get("region"),
+                       upscale=a.get("upscale"), langs=a.get("langs"),
+                       tiles=a.get("tiles"), psm=a.get("psm"),
+                       cache=a.get("cache", True))
         # 每条 item 上的 `words` 词块表是给 _anchor 算落点用的内部数据，
         # 一条能带上六七个词块，整屏一百多条时这份 JSON 有三四倍的体积。
         # 模型要的只是文字和位置，默认剥掉；真要词块就传 words: true。
@@ -3135,7 +3315,24 @@ def handle(req):
         data, age = S.shot(int(a.get("freshMs", 250)))
         out["ageMs"] = round(age, 1)
         out.update({"logical": S.logical, "physical": S.physical})
-        data, out["size"] = shrink_jpeg(data, int(a.get("maxWidth", 1536)))
+        # 动作后的这张图同样画刻度：模型刚点完往往要「看一眼再点下一个」，
+        # 而那一刻它最需要的就是坐标 —— 干净图省不了几个字节。
+        grid = bool(a.get("grid", GRID_DEFAULT))
+        gw = int(a.get("gridStep", GRID_STEP) or GRID_STEP)
+        out["grid"] = grid
+        if grid:
+            data, out["size"] = float_shrink(data, int(a.get("maxWidth", 1536)))
+            import io as _io
+            from PIL import Image as _Im
+            _im = _Im.open(_io.BytesIO(data)).convert("RGB")
+            _im, _gnote = draw_grid(_im, gw, S.logical)
+            _buf = _io.BytesIO()
+            _im.save(_buf, format="JPEG", quality=92)
+            data = _buf.getvalue()
+            out["size"] = [_im.width, _im.height]
+            out["note"] = _gnote
+        else:
+            data, out["size"] = shrink_jpeg(data, int(a.get("maxWidth", 1536)))
         out["region"] = [0, 0] + list(S.logical or [])
         return {"ok": True, "result": b64(out, data)}
 
@@ -3164,7 +3361,9 @@ def handle(req):
         # 输出宽度的硬上限：宿主能收的宽度、以及调用方给的 maxWidth，取小的那个。
         # 超过它的放大不是「更清楚」—— 交出去会被宿主降采样回来，先放大再缩回去，
         # 反而比不放大更糊（实测 scale=3 的 4500 宽图，到模型手上只剩 1600 宽）。
-        hard = HOST_MAX_W
+        # maxWidth < 0 表示「不设上限，给原图」—— 存档要的就是原始分辨率，
+        # 不能让宿主上限把它压成 1600 宽。0 仍按「没指定」处理，和别处默认一致。
+        hard = HOST_MAX_W if mw >= 0 else im.width
         if mw > 0:
             hard = min(hard, mw)
         if im.width * scale > hard:
@@ -3172,6 +3371,17 @@ def handle(req):
         if scale != 1:
             im = im.resize((max(1, int(round(im.width * scale))),
                             max(1, int(round(im.height * scale)))), Image.LANCZOS)
+        # 这块图也可能被模型用来「在这块里找坐标」，同样画上刻度。
+        # 注意刻度画的是**逻辑**坐标，所以要按整屏的逻辑体系画，而不是从 0 起：
+        # 传 region 的左上角让刻度续上整屏的编号，模型读到的数字可直接用。
+        gnote = ""
+        if bool(a.get("grid", GRID_DEFAULT)):
+            gw = int(a.get("gridStep", GRID_STEP) or GRID_STEP)
+            # 传 origin = 这块图左上角的逻辑坐标，刻度数字直接就是整屏的绝对
+            # 逻辑坐标 —— 模型读到「300」就是逻辑 x=300，不用再加偏移量。
+            # 上一版让人自己加偏移，实测模型十次有两次忘了加。
+            im, gnote = draw_grid(im, gw, (im.width / sx, im.height / sx),
+                                  (x0 / sx, y0 / sx))
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=92)
         return {"ok": True, "result": b64({"logical": S.logical,
@@ -3179,6 +3389,8 @@ def handle(req):
                                            "region": region,
                                            "size": [im.width, im.height],
                                            "scale": round(scale, 4),
+                                           "grid": bool(a.get("grid", GRID_DEFAULT)),
+                                           "note": gnote,
                                            "ageMs": round(age, 1)}, buf.getvalue())}
 
     if m == "shot_text":
@@ -3203,7 +3415,30 @@ def handle(req):
         hy = hit.get("y", hit.get("cy", 0))
         hw = hit.get("w", 0)
         hh = hit.get("h", 0)
-        data, age = S.shot(int(a.get("freshMs", 180)))
+        # 坐标是从 OCR 那一帧算出来的，裁剪必须用**同一帧**。
+        # 历史 bug：这里曾经重新 S.shot() 取一帧，看起来天经地义（「要最新的
+        # 画面」），实际是拿旧坐标裁新画面 —— 只要定位和裁剪之间画面变过
+        # （左侧面板 hover 时在「工作区」和「目录 讨论 笔记 标注」之间切换，
+        # 实测就是这一处），裁出来的东西和 needle 毫无关系，而且照样返回
+        # ok，调用方只看得到一张莫名其妙的图。坐标是对的，帧是错的。
+        data = S.ocr_frame()
+        if data is None:
+            # 没有可用的 OCR 帧（刚被别处操作顶掉 / 太久远），重新定位一次，
+            # 拿到新帧新坐标，宁可多付一遍 OCR 也不拿过期画面硬裁。
+            hit, items, meta = S.locate(needle, nth=int(a.get("nth", 0)),
+                                        max_pages=int(a.get("maxPages", 0)),
+                                        scroll=False, window=a.get("window"),
+                                        dismiss=False)
+            if hit is None:
+                raise Failure("屏幕上没找到「%s」（画面刚变过，重找仍未命中）" % needle)
+            hx = hit.get("x", hit.get("cx", 0))
+            hy = hit.get("y", hit.get("cy", 0))
+            hw = hit.get("w", 0)
+            hh = hit.get("h", 0)
+            data = S.ocr_frame()
+            if data is None:
+                raise Failure("OCR 帧不可用，无法保证裁剪命中「%s」" % needle)
+        age = (time.monotonic() - S._last_ocr_at) * 1000.0
         from PIL import Image
         import io
         im = Image.open(io.BytesIO(data))
@@ -3216,6 +3451,23 @@ def handle(req):
         im = im.crop((x0, y0, x1, y1))
         region = [round(x0 / sx, 1), round(y0 / sx, 1),
                   round((x1 - x0) / sx, 1), round((y1 - y0) / sx, 1)]
+        # 裁完回头验一眼：把这一小块再读一遍，needle 得真的在里面。
+        # 这一步存在的理由就是上面那个 bug —— 坐标对、帧错时，返回照样是
+        # ok + 一张图，调用方没有任何线索知道裁歪了。多付 150ms 换一个
+        # 「裁错就明说」，比让模型对着一张错图猜要划算得多。
+        check = None
+        try:
+            # 用与 needle 同语种的模型校验。拿 chi_sim 去读英文会吐一串乱码，
+            # 那样每次点英文按钮都会误报「裁歪了」，比不校验更糟。
+            vlang = "chi_sim" if self._cjk_count(str(needle)) else "eng"
+            rows = self._ocr_image(im, vlang, 1.0, tiles="1x1")
+            got = " ".join(r[0] for r in rows) if rows else ""
+            # 中文逐字报框，拼起来会带一堆空格；比对时去掉空格看包含关系
+            want = needle.strip().lower()
+            if got and want and want not in got.replace(" ", "").lower():
+                check = {"ok": False, "got": got[:120]}
+        except Exception:
+            check = None   # 校验本身失败不算裁错，静默放过
         # 抠出来的小块多半很窄，直接按宿主上限放到最大 —— 放大倍数夹在上限内，
         # 这样「看清这行字」这件事一次就能做到位。
         scale = 1.0
@@ -3227,14 +3479,19 @@ def handle(req):
                             max(1, int(round(im.height * scale)))), Image.LANCZOS)
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=92)
-        return {"ok": True, "result": b64({"logical": S.logical,
-                                           "physical": S.physical,
-                                           "region": region,
-                                           "size": [im.width, im.height],
-                                           "scale": round(scale, 4),
-                                           "text": hit.get("text"),
-                                           "pages": meta.get("pages", 0),
-                                           "ageMs": round(age, 1)}, buf.getvalue())}
+        out = {"logical": S.logical,
+               "physical": S.physical,
+               "region": region,
+               "size": [im.width, im.height],
+               "scale": round(scale, 4),
+               "text": hit.get("text"),
+               "pages": meta.get("pages", 0),
+               "ageMs": round(age, 1)}
+        if check is not None:
+            # 明说裁歪了，并把这一块里真正读到的东西给出来 —— 调用方据此
+            # 决定是重试、还是改用 region 直接截。
+            out["verify"] = check
+        return {"ok": True, "result": b64(out, buf.getvalue())}
 
     raise Failure("不认识的方法: %s" % m)
 
